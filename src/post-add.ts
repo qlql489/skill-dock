@@ -16,6 +16,7 @@ import { openModal } from "./modal";
 import { paintIcons } from "./icon";
 import { toast } from "./toast";
 import { getAddDefaultInstallTargets } from "./prefs";
+import { installationTargets } from "./targets-links";
 import { agentIconMarkup, paintAgentIcons } from "./agent-icons";
 import { escapeHtml } from "./views/library";
 
@@ -69,8 +70,9 @@ function openPostAddPicker(
   const snap = store.get();
   const canWatch = kind === "local";
   // 开关打开 = 添加 skills 默认安装到全部已启用的 Agents（设置页可关）。
+  // 安装位口径：节点启用时关联子项折叠进共享节点。
   const precheckAll = getAddDefaultInstallTargets();
-  const enabledTargets = snap.targets.filter((t) => t.enabled);
+  const enabledTargets = installationTargets(snap);
   const noTargets = enabledTargets.length === 0;
 
   const body = document.createElement("div");

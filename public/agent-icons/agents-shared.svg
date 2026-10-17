@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 通用技能目录（~/.agents/skills 共享节点）：暗底 + 白色「文件夹 + 多端接入」
+     标记 —— 文件夹代表共享目录，下方三点一线代表多个 Agent 共读。 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800">
+  <rect width="800" height="800" rx="120" fill="#09090b"/>
+  <path fill="#fff" fill-rule="evenodd" d="
+    M150 220
+    H340
+    L400 280
+    H650
+    V460
+    H550
+    V520
+    H650
+    V580
+    H150
+    Z
+    M230 520
+    H330
+    V460
+    H230
+    Z
+    M370 520
+    H470
+    V460
+    H370
+    Z"/>
+</svg>

@@ -52,6 +52,12 @@ export interface AgentTarget {
   tag: string | null;
   /** Runtime flag: agent's CLI or home dir was detected on this machine. */
   detected: boolean;
+  /** true = 共享目录节点（当前只有 agents-shared），代表多个 Agent 共读的技能目录 */
+  is_shared_dir: boolean;
+  /** 关联到的共享目录节点 id；null = 独立 Agent，安装落自己的默认目录 */
+  linked_to: string | null;
+  /** 用户是否手动改过关联（改过就不再被默认关联迁移覆盖） */
+  link_touched: boolean;
 }
 
 /** classify_target_path：添加/编辑 Agent 时对输入路径的实时识别结果。 */
@@ -276,13 +282,16 @@ export interface TargetSkillEntry {
   symlink_target: string | null;
   has_skill_md: boolean;
   /**
-   * `managed` is a live link created by this app, `external_symlink` is a
-   * user/other-tool link, and `local` is a real directory in the target.
+   * 状态是两个正交维度的组合：
+   * · 形态 = is_symlink（软链 or 本地真实目录）
+   * · 管理 = managed（SkillDock 安装且台账认领；软链被改指后算未纳管）
+   * 本地真实目录恒为 managed=false —— 安装恒为软链。
    */
-  kind: SkillLocationKind;
+  managed: boolean;
 }
 
-export type SkillLocationKind = "local" | "managed" | "external_symlink";
+export type SkillForm = "symlink" | "local";
+export type ManagedFilter = "yes" | "no";
 
 /** A raw skill discovered from one of the configured Agent targets. */
 export interface DiscoveredAgentSkill extends TargetSkillEntry {

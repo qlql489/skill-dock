@@ -871,6 +871,18 @@ a:hover { text-decoration: underline; }
   padding-bottom: 10px; margin-bottom: 12px;
   border-bottom: 1px dashed var(--border-soft);
 }
+/* 组内搜索行：展开区顶部、整组操作行上方（不画分隔线，和工具行同属一个操作区） */
+.group-section__search {
+  display: flex; align-items: center; gap: 8px;
+  padding-bottom: 10px;
+}
+.group-section__searchbox { flex: 0 1 320px; min-width: 180px; }
+.group-section__searchcount {
+  font-family: var(--font-mono); font-size: 11px; color: var(--ink-mute);
+}
+.group-section__nomatch {
+  font-size: 12.5px; color: var(--ink-mute); padding: 8px 0 4px;
+}
 
 .lib-grid {
   display: flex;
@@ -1164,6 +1176,11 @@ a:hover { text-decoration: underline; }
 .stat-chip--managed:hover { border-color: var(--success); color: var(--success); }
 .stat-chip--external_symlink:hover { border-color: var(--info); color: var(--info); }
 .stat-chip--zero .stat-chip__num { color: var(--ink-mute); }
+/* 两维统计 chip：形态（软链/本地）与 管理（纳管/未纳管） */
+.stat-chip--form .stat-chip__dot { background: rgb(var(--accent-rgb)); }
+.stat-chip--form:hover { border-color: rgb(var(--accent-rgb)); color: rgb(var(--accent-rgb)); }
+.stat-chip--unmanaged .stat-chip__dot { background: var(--info); }
+.stat-chip--unmanaged:hover { border-color: var(--info); color: var(--info); }
 .stat-chip__num {
   font-family: var(--font-mono);
   font-size: 10px;
@@ -1355,6 +1372,10 @@ a:hover { text-decoration: underline; }
 .kind-filter__pill--local .kind-filter__dot { background: var(--ink-mute); }
 .kind-filter__pill--managed .kind-filter__dot { background: var(--success); }
 .kind-filter__pill--external_symlink .kind-filter__dot { background: var(--info); }
+/* 两维筛选：形态（软链/本地）与 管理（纳管/未纳管） */
+.kind-filter__dim { font-size: 11px; color: var(--ink-mute); margin-right: 2px; }
+.kind-filter__pill--form .kind-filter__dot { background: rgb(var(--accent-rgb)); }
+.kind-filter__pill--unmanaged .kind-filter__dot { background: var(--info); }
 .kind-filter__num {
   font-family: var(--font-mono);
   font-size: 10px;
@@ -1517,6 +1538,11 @@ a:hover { text-decoration: underline; }
   color: var(--success);
   background: var(--success-soft);
   border: 1px solid transparent;
+}
+.skill-item__badge--unmanaged {
+  color: var(--ink-mute);
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border);
 }
 .skill-item__badge--not-installed {
   color: var(--ink-mute);
@@ -3809,6 +3835,53 @@ button.src2-chip--link:hover { background: rgba(var(--accent-rgb), .1); border-c
   border: 1px solid var(--accent-line);
   vertical-align: 1px;
 }
+/* 「共用」小胶囊：关联子项行尾，点击跳到共享目录节点 */
+button.tgt-shared-badge { cursor: pointer; color: var(--ink-2); background: var(--bg-elev-2); border-color: var(--border); }
+button.tgt-shared-badge:hover { color: rgb(var(--accent-rgb)); border-color: var(--accent-line); }
+button.tgt-vault-warn { cursor: pointer; color: var(--warn, #b45309); background: transparent; border-color: currentColor; }
+/* 节点行下方的关联列表（折叠模式） */
+.tgt-link-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 2px 0 8px 34px;
+  padding: 6px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: var(--bg-inset, var(--bg-elev));
+}
+.tgt-link-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.tgt-link-row:hover { background: var(--bg-elev-2); }
+.tgt-link-row .src-row__main { flex: 1; min-width: 0; }
+.tgt-link-row .src-row__name { font-size: 13px; }
+.tgt-link-row .src-row__path { font-size: 11.5px; }
+/* 节点行的「支持 N 个 Agent」胶囊：比普通徽章高一些，尾部带展开箭头 */
+.tgt-link-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+  color: rgb(var(--accent-rgb));
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  vertical-align: 1px;
+}
+.tgt-link-pill:hover { border-color: rgb(var(--accent-rgb)); }
+.tgt-link-pill .icon { display: inline-flex; transition: transform 0.15s var(--ease-out, ease); }
+.tgt-link-pill[data-open="true"] .icon { transform: rotate(90deg); }
 .tgt-form__reset[hidden] { display: none; }
 
 /* 来源行类型胶囊：仅「全部」tab 显示，git/本地 色区分 */

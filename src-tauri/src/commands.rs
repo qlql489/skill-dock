@@ -556,22 +556,14 @@ pub fn list_targets(state: State<'_, Arc<AppState>>) -> Result<Vec<AgentTarget>,
 
 /// Classification for a directory discovered under an agent target.
 ///
-/// `Managed` is intentionally stricter than merely finding an installation
-/// record: the on-disk entry must still be a symlink and its resolved target
-/// must match the source path recorded for that installation. If a user
-/// repoints a managed symlink, it is surfaced as `ExternalSymlink` instead of
-/// silently claiming ownership of it.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ExistingSkillKind {
-    Local,
-    Managed,
-    ExternalSymlink,
-}
-
-/// One entry in a target's skills_dir — what's actually on disk, regardless
-/// of whether SkillDock installed it. This is what the agents page shows
-/// when an agent row is expanded.
+/// 状态是两个正交维度的组合，由两个字段分别表达：
+/// - 形态：[`TargetSkillEntry::is_symlink`]（软链 or 本地真实目录）
+/// - 管理：[`TargetSkillEntry::managed`]（安装台账认领）
+///
+/// `managed` 的口径刻意从严：磁盘上必须是软链、链接路径与台账一致、
+/// 且解析后仍指向台账记录的来源。用户把软链改指别处时算未纳管，
+/// 应用不冒领。本地真实目录恒为 false —— 安装恒为软链，
+/// "本地 + 纳管"在当前架构下不存在。
 #[derive(Debug, Clone, Serialize)]
 pub struct TargetSkillEntry {
     pub name: String,
@@ -582,17 +574,16 @@ pub struct TargetSkillEntry {
     pub target_id: String,
     pub target_name: String,
     pub target_skills_dir: String,
-    /// True if this entry is a symlink (as opposed to a real folder).
+    /// 形态：true = 符号链接，false = 本地真实目录。
     pub is_symlink: bool,
     /// When `is_symlink` is true, the resolved destination address. For a
     /// dangling link this falls back to the absolute path implied by the raw
     /// link, so callers can still diagnose it.
     pub symlink_target: Option<String>,
-    /// Whether the entry contains a SKILL.md (following symlinks).
+    /// Whether this entry contains a SKILL.md (following symlinks).
     pub has_skill_md: bool,
-    /// Whether this is a normal local directory, a symlink installed by this
-    /// app, or an unmanaged/external symlink.
-    pub kind: ExistingSkillKind,
+    /// 管理维度：安装台账认领（见结构体注释的从严口径）。
+    pub managed: bool,
 }
 
 /// Discover every directory/symlink currently present in every configured
@@ -696,7 +687,7 @@ fn discover_target_skills(
             // `is_file` follows a directory symlink, so this also tells the
             // caller whether a discovered entry looks like a real skill.
             let has_skill_md = path.join("SKILL.md").is_file();
-            let kind = classify_existing_skill(
+            let managed = entry_is_managed(
                 &path,
                 &target.id,
                 is_symlink,
@@ -714,7 +705,7 @@ fn discover_target_skills(
                 is_symlink,
                 symlink_target,
                 has_skill_md,
-                kind,
+                managed,
             });
         }
         }
@@ -729,38 +720,38 @@ fn discover_target_skills(
     result
 }
 
-fn classify_existing_skill(
+fn entry_is_managed(
     entry_path: &Path,
     target_id: &str,
     is_symlink: bool,
     resolved_target: Option<&Path>,
     installations: &[Installation],
     skills: &BTreeMap<String, Skill>,
-) -> ExistingSkillKind {
+) -> bool {
     if !is_symlink {
-        return ExistingSkillKind::Local;
+        return false; // 本地真实目录：安装恒为软链，不存在"本地+纳管"
     }
 
     let Some(resolved_target) = resolved_target else {
-        return ExistingSkillKind::ExternalSymlink;
+        return false; // 悬空链接
     };
     let Some(installation) = installations.iter().find(|installation| {
         installation.target_id == target_id
             && same_entry_path(&installation.link_path, entry_path)
     }) else {
-        return ExistingSkillKind::ExternalSymlink;
+        return false; // 台账无记录：外部软链
     };
     let Some(skill) = skills.get(&installation.skill_id) else {
-        return ExistingSkillKind::ExternalSymlink;
+        return false;
     };
 
     if same_target_path(resolved_target, &skill.absolute_path) {
-        ExistingSkillKind::Managed
+        true
     } else {
         // The record exists, but the link was repointed outside the source
-        // recorded by the app. Treat it as external so discovery never grants
-        // ownership based on stale metadata.
-        ExistingSkillKind::ExternalSymlink
+        // recorded by the app. Treat it as unmanaged so discovery never
+        // grants ownership based on stale metadata.
+        false
     }
 }
 
@@ -1159,8 +1150,7 @@ pub fn install_source_group(
 }
 
 /// Uninstall every skill belonging to a source from one target. Does NOT
-/// hide them — they reappear on the next install. (Use delete_skill / the
-/// group delete for permanent removal.)
+/// hide them — they remain available for a later install.
 #[tauri::command]
 pub fn uninstall_source_group(
     req: GroupTargetRequest,
@@ -1170,14 +1160,16 @@ pub fn uninstall_source_group(
     let mut removed = 0usize;
     {
         let mut guard = state.inner.write();
+        // 关联解析：记录可能记在共享节点名下，按解析后的安装位找。
+        let effective_tid = symlinks::resolve_link_id(&guard, &req.target_id);
         let skill_ids: Vec<String> = guard
             .installations
             .iter()
-            .filter(|i| i.target_id == req.target_id && i.skill_id.starts_with(&format!("{id}:")))
+            .filter(|i| i.target_id == effective_tid && i.skill_id.starts_with(&format!("{id}:")))
             .map(|i| i.skill_id.clone())
             .collect();
         for sid in skill_ids {
-            if symlinks::uninstall(&mut guard, &sid, &req.target_id).is_ok() {
+            if symlinks::uninstall(&mut guard, &sid, &effective_tid).is_ok() {
                 removed += 1;
             }
         }
@@ -1253,48 +1245,53 @@ pub fn update_source_group(
     Ok(())
 }
 
-/// Delete a whole group: uninstall all of a source's skills from every
-/// target AND hide them (so they don't reappear on rescan). The source
-/// record itself stays — only its skills are cleared.
-#[tauri::command]
-pub fn delete_source_group(
-    source_id: String,
-    state: State<'_, Arc<AppState>>,
-) -> Result<usize, String> {
-    let id = Uuid::parse_str(&source_id).map_err(|e| e.to_string())?;
+/// Uninstall a source's skills from every target without hiding the skills or
+/// removing the source. Disable auto-sync so a later rescan does not reinstall
+/// the links the user just removed.
+#[derive(Debug, Serialize)]
+pub struct GroupUninstallResult {
+    pub removed: usize,
+    pub failed: Vec<String>,
+}
+
+fn uninstall_group_from_all_targets(
+    state: &mut crate::state::PersistedState,
+    id: Uuid,
+) -> Result<GroupUninstallResult, String> {
+    if !state.sources.iter().any(|s| s.id == id) {
+        return Err(format!("source not found: {id}"));
+    }
+
+    let prefix = format!("{id}:");
+    let installs: Vec<(String, String)> = state
+        .installations
+        .iter()
+        .filter(|i| i.skill_id.starts_with(&prefix))
+        .map(|i| (i.skill_id.clone(), i.target_id.clone()))
+        .collect();
     let mut removed = 0usize;
-    {
-        let mut guard = state.inner.write();
-        let prefix = format!("{id}:");
-        // Uninstall from every target.
-        let installs: Vec<(String, String)> = guard
-            .installations
-            .iter()
-            .filter(|i| i.skill_id.starts_with(&prefix))
-            .map(|i| (i.skill_id.clone(), i.target_id.clone()))
-            .collect();
-        for (sid, tid) in installs {
-            if symlinks::uninstall(&mut guard, &sid, &tid).is_ok() {
-                removed += 1;
-            }
-        }
-        // Hide every skill of this source and drop them from the cache.
-        let skill_ids: Vec<String> = guard
-            .skills
-            .keys()
-            .filter(|k| k.starts_with(&prefix))
-            .cloned()
-            .collect();
-        for sid in &skill_ids {
-            guard.hidden_skills.insert(sid.clone());
-            guard.skills.remove(sid);
-        }
-        if let Some(s) = guard.sources.iter_mut().find(|s| s.id == id) {
-            s.skill_count = 0;
+    let mut failed = Vec::new();
+    for (sid, tid) in installs {
+        match symlinks::uninstall(state, &sid, &tid) {
+            Ok(()) => removed += 1,
+            Err(e) => failed.push(format!("{sid} → {tid}: {e}")),
         }
     }
+    if let Some(source) = state.sources.iter_mut().find(|s| s.id == id) {
+        source.auto_sync_targets.clear();
+    }
+    Ok(GroupUninstallResult { removed, failed })
+}
+
+#[tauri::command]
+pub fn uninstall_source_group_all(
+    source_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<GroupUninstallResult, String> {
+    let id = Uuid::parse_str(&source_id).map_err(|e| e.to_string())?;
+    let result = uninstall_group_from_all_targets(&mut state.inner.write(), id)?;
     state.save().map_err(|e| e.to_string())?;
-    Ok(removed)
+    Ok(result)
 }
 
 /// Toggle a source's display mode between Flat and Grouped. Pure UI semantic
@@ -1756,9 +1753,105 @@ mod diff_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::PersistedState;
     use chrono::Utc;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_group_keeps_source_and_skills_but_removes_its_links() {
+        let root = unique_test_dir();
+        let source_dir = root.join("source");
+        let target_dir = root.join("target");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let mut state = PersistedState::current();
+        let source = sources::add_local(
+            &mut state,
+            "Test".into(),
+            source_dir.to_string_lossy().into_owned(),
+            SourceMode::Grouped,
+            vec!["agent".into()],
+        )
+        .unwrap();
+        let skill_id = format!("{}:skill", source.id);
+        let skill_dir = source_dir.join("skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        state.skills.insert(skill_id.clone(), Skill {
+            id: skill_id.clone(),
+            source_id: source.id,
+            name: "skill".into(),
+            description: String::new(),
+            relative_path: PathBuf::from("skill"),
+            absolute_path: skill_dir.clone(),
+            has_skill_md: true,
+            content_hash: String::new(),
+            modified_at: Utc::now(),
+            size_bytes: 0,
+            is_shared: false,
+            is_symlink: false,
+            symlink_target: None,
+        });
+        let link = target_dir.join("skill");
+        std::os::unix::fs::symlink(&skill_dir, &link).unwrap();
+        state.installations.push(Installation {
+            skill_id: skill_id.clone(),
+            target_id: "agent".into(),
+            link_path: link.clone(),
+            installed_at: Utc::now(),
+            status: String::new(),
+        });
+
+        let result = uninstall_group_from_all_targets(&mut state, source.id).unwrap();
+        assert_eq!(result.removed, 1);
+        assert!(result.failed.is_empty());
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(skill_dir.is_dir());
+        assert!(state.sources.iter().any(|s| s.id == source.id && s.auto_sync_targets.is_empty()));
+        assert!(state.skills.contains_key(&skill_id));
+        assert!(state.installations.is_empty());
+        assert!(!state.hidden_skills.contains(&skill_id));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_group_reports_non_symlink_conflict_without_deleting_it() {
+        let root = unique_test_dir();
+        let source_dir = root.join("source");
+        let occupied = root.join("occupied");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&occupied).unwrap();
+        let mut state = PersistedState::current();
+        let source = sources::add_local(
+            &mut state,
+            "Test".into(),
+            source_dir.to_string_lossy().into_owned(),
+            SourceMode::Grouped,
+            vec!["agent".into()],
+        )
+        .unwrap();
+        let skill_id = format!("{}:skill", source.id);
+        state.installations.push(Installation {
+            skill_id,
+            target_id: "agent".into(),
+            link_path: occupied.clone(),
+            installed_at: Utc::now(),
+            status: String::new(),
+        });
+
+        let result = uninstall_group_from_all_targets(&mut state, source.id).unwrap();
+        assert_eq!(result.removed, 0);
+        assert_eq!(result.failed.len(), 1);
+        assert!(occupied.is_dir());
+        assert_eq!(state.installations.len(), 1);
+        assert!(state.sources.iter().any(|s| s.id == source.id && s.auto_sync_targets.is_empty()));
+
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1792,6 +1885,9 @@ mod tests {
             tag: None,
             detected: true,
             user_touched: false,
+            is_shared_dir: false,
+            linked_to: None,
+            link_touched: false,
         };
         let skill = Skill {
             id: "managed-skill-id".to_string(),
@@ -1829,20 +1925,18 @@ mod tests {
             .iter()
             .map(|entry| (entry.name.as_str(), entry))
             .collect();
-        assert_eq!(by_name["local-skill"].kind, ExistingSkillKind::Local);
+        // 两维口径：本地目录 = 形态"本地" + 未纳管；managed 软链 = 形态
+        // "软链" + 纳管；外部软链 = 形态"软链" + 未纳管。
         assert!(!by_name["local-skill"].is_symlink);
-        assert_eq!(
-            by_name["managed-skill"].kind,
-            ExistingSkillKind::Managed
-        );
+        assert!(!by_name["local-skill"].managed);
+        assert!(by_name["managed-skill"].is_symlink);
+        assert!(by_name["managed-skill"].managed);
         assert_eq!(
             by_name["managed-skill"].symlink_target.as_deref().map(PathBuf::from),
             Some(canonical_or_original(&managed_source))
         );
-        assert_eq!(
-            by_name["external-skill"].kind,
-            ExistingSkillKind::ExternalSymlink
-        );
+        assert!(by_name["external-skill"].is_symlink);
+        assert!(!by_name["external-skill"].managed);
         assert_eq!(by_name["managed-skill"].target_id, "target");
         assert_eq!(by_name["managed-skill"].target_name, "Test Agent");
         assert_eq!(by_name["managed-skill"].target_skills_dir, target_dir.to_string_lossy());
@@ -1875,6 +1969,9 @@ mod tests {
             tag: None,
             detected: true,
             user_touched: false,
+            is_shared_dir: false,
+            linked_to: None,
+            link_touched: false,
         };
         let skill = Skill {
             id: "skill-id".to_string(),
@@ -1903,7 +2000,8 @@ mod tests {
 
         let entries = discover_target_skills(std::slice::from_ref(&target), &[installation], &skills);
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].kind, ExistingSkillKind::ExternalSymlink);
+        assert!(entries[0].is_symlink);
+        assert!(!entries[0].managed, "被改指的软链不得记为纳管");
 
         fs::remove_dir_all(root).unwrap();
     }

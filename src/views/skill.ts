@@ -19,6 +19,7 @@ import { openModal } from "../modal";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { escapeHtml, marked } from "./library";
 import { agentIconMarkup, paintAgentIcons } from "../agent-icons";
+import { installationTargets } from "../targets-links";
 import type { FileTreeNode, LocalSkillMeta, PreviewCell, SkillTargetDiff } from "../types";
 
 /** 返回目标：从哪个页面进入详情，返回时就回哪个页面（SPA 内记忆）。 */
@@ -156,7 +157,7 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
     try {
       const snap = store.get();
       if (!snap.skills.some((s) => s.id === skillRef.id)) return;
-      const targets = snap.targets.filter((t) => t.enabled);
+      const targets = installationTargets(snap);
       const cells = await api.previewCells([skillRef.id], targets.map((t) => t.id));
       if (token !== cellsToken) return;
       cellsByTarget = new Map(cells.map((c) => [c.target_id, c]));
@@ -188,7 +189,8 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
 
     // Agent 网格：图标 + 名称 + 开关，铺在简介下方（对标 AgentToggleSection）。
     // 有冲突（失效/占用/同名占位）的格子换成冲突徽章，点击看原因与文件对比。
-    const enabledTargets = snap.targets.filter((t) => t.enabled);
+    // targets 已是安装位口径：节点启用时关联子项折叠进共享节点。
+    const enabledTargets = installationTargets(snap);
     const tiles: string[] = [];
     for (const t of enabledTargets) {
       const inst = snap.installations.find(

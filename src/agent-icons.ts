@@ -15,6 +15,8 @@ function escapeAttribute(value: string): string {
 const AGENT_ICON_FILES: Record<string, string> = {
   adal: "adal.png",
   amp: "amp.svg",
+  // 通用skills目录节点（~/.agents/skills 共享目录）
+  "agents-shared": "agents-shared.svg",
   antigravity: "antigravity.png",
   augment: "augment.svg",
   bob: "bob.png",
@@ -46,6 +48,8 @@ const AGENT_ICON_FILES: Record<string, string> = {
   kiro: "kiro.svg",
   kode: "kode.png",
   mcpjam: "mcpjam.png",
+  // Xiaomi MiMo Code（兼容 ~/.agents/skills，默认关联共享目录节点）
+  mimo: "mimo.svg",
   minimax: "minimax-mark.svg",
   minimax_builtin: "minimax-mark.svg",
   "minimax-builtin": "minimax-mark.svg",

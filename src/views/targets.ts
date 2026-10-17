@@ -17,7 +17,9 @@ import { ask, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { escapeHtml } from "./library";
 import { openModal } from "../modal";
 import { agentIconMarkup } from "../agent-icons";
-import type { AgentTarget, BuiltinDirInfo, PathInsight, SkillLocationKind, DiscoveredAgentSkill } from "../types";
+import { getShowLinkedAgents, getVaultPath } from "../prefs";
+import { sharedNode, linkedChildren } from "../targets-links";
+import type { AgentTarget, BuiltinDirInfo, PathInsight, SkillForm, ManagedFilter, DiscoveredAgentSkill } from "../types";
 
 type TargetsView = "list" | "cards";
 const VIEW_KEY = "skill-dock:targets-view";
@@ -30,31 +32,39 @@ function loadView(): TargetsView {
   }
 }
 
-const KIND_CHIPS: { kind: SkillLocationKind; label: string; hint: string }[] = [
-  { kind: "local", label: "本地", hint: "真实目录，未由 SkillDock 安装" },
-  { kind: "managed", label: "已安装", hint: "由 SkillDock 创建的软链接" },
-  { kind: "external_symlink", label: "符号链接", hint: "外部创建的软链接" },
+// 状态是两个正交维度的组合（形态 × 管理），统计 chip 按维度各给一格，
+// 点击带对应维度的筛选进入 agent-skills 页。
+const FORM_CHIPS: { form: SkillForm; label: string; hint: string }[] = [
+  { form: "symlink", label: "软链", hint: "符号链接条目（含已纳管与外部链接）" },
+  { form: "local", label: "本地", hint: "真实目录，实体文件就在技能目录里" },
+];
+const MANAGED_CHIPS: { managed: "yes" | "no"; label: string; hint: string }[] = [
+  { managed: "yes", label: "已纳管", hint: "SkillDock 安装并记入台账的软链" },
+  { managed: "no", label: "未纳管", hint: "本应用不掌管的条目（外部软链 + 散装目录）" },
 ];
 
-/** 一个 target 的分类计数。kind 字段缺失时按旧 DTO 的 is_symlink 兜底。 */
+/** 一个 target 的两维计数（未纳管数由总数推导）。 */
 interface KindCounts {
+  symlink: number;
   local: number;
   managed: number;
-  external_symlink: number;
   total: number;
 }
 
-function entryKind(e: DiscoveredAgentSkill): SkillLocationKind {
-  if (e.kind === "local" || e.kind === "managed" || e.kind === "external_symlink") return e.kind;
-  return e.is_symlink ? "external_symlink" : "local";
+/** 兼容旧 DTO（热重载窗口里可能没有 managed 字段）：退回退役的 kind 枚举。 */
+function isManaged(e: DiscoveredAgentSkill): boolean {
+  if (typeof e.managed === "boolean") return e.managed;
+  return (e as unknown as { kind?: string }).kind === "managed";
 }
 
 function aggregate(entries: DiscoveredAgentSkill[]): Map<string, KindCounts> {
   const map = new Map<string, KindCounts>();
   for (const e of entries) {
     if (!e.has_skill_md) continue;
-    const c = map.get(e.target_id) ?? { local: 0, managed: 0, external_symlink: 0, total: 0 };
-    c[entryKind(e)]++;
+    const c = map.get(e.target_id) ?? { symlink: 0, local: 0, managed: 0, total: 0 };
+    if (e.is_symlink) c.symlink++;
+    else c.local++;
+    if (isManaged(e)) c.managed++;
     c.total++;
     map.set(e.target_id, c);
   }
@@ -69,8 +79,75 @@ function extrasBadge(tgt: AgentTarget): string {
   return ` <span class="tgt-extra-badge" title="额外技能地址：\n${escapeHtml(list)}">+${n}</span>`;
 }
 
+/** 关联子项行尾的「共用」小胶囊：安装位在共享目录，点击跳到节点。 */
+function sharedBadge(tgt: AgentTarget): string {
+  if (!tgt.linked_to) return "";
+  return ` <button class="tgt-extra-badge tgt-shared-badge" data-shared-jump="${escapeHtml(tgt.linked_to)}" title="已关联「通用skills目录」：安装落在 ~/.agents/skills，点击查看">共用</button>`;
+}
+
 // 内置目标的 id 都是 kebab-case 字符串；用户手加的自定义目标是 UUID。
 const isCustomTarget = (t: AgentTarget) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}/i.test(t.id);
+
+/**Agents 页可见性分组的统一口径：折叠开关、共享节点、关联子项都在这算。 */
+interface VisibleLists {
+  /** true = 折叠模式（设置里关掉了「显示已关联的 Agent」）。 */
+  fold: boolean;
+  node: AgentTarget | undefined;
+  /** 节点的全部关联子项（无论启用与否）。 */
+  children: AgentTarget[];
+  /** 已启用区块要显示的行（节点固定第一；折叠时不含关联子项）。 */
+  enabled: AgentTarget[];
+  /** 未启用面板要显示的行（折叠时不含关联子项）。 */
+  disabled: AgentTarget[];
+  /** 因折叠而从两个区块里隐去的、仍处于启用态的子项（重排时要占位）。 */
+  hiddenEnabled: AgentTarget[];
+}
+
+/** 共享目录节点的展示位固定第一，其余保持原有相对顺序。 */
+function nodeFirst(list: AgentTarget[]): AgentTarget[] {
+  const idx = list.findIndex((t) => t.is_shared_dir);
+  if (idx <= 0) return list;
+  const rest = list.slice();
+  const [node] = rest.splice(idx, 1);
+  return [node, ...rest];
+}
+
+function computeVisible(targets: AgentTarget[]): VisibleLists {
+  const fold = !getShowLinkedAgents();
+  const node = sharedNode(targets);
+  const children = node ? linkedChildren(node.id, targets) : [];
+  const childIds = new Set(children.map((c) => c.id));
+  const enabledAll = nodeFirst(targets.filter((t) => t.enabled));
+  const disabled = nodeFirst(targets.filter((t) => !t.enabled));
+  if (fold && node) {
+    // 折叠时关联子项从「已启用」「未启用」两个区块整体移除（无论节点
+    // 与子项自身的启用态），只出现在节点的关联列表里；未启用面板的
+    // 计数也随之扣掉。
+    return {
+      fold,
+      node,
+      children,
+      enabled: enabledAll.filter((t) => !childIds.has(t.id)),
+      disabled: disabled.filter((t) => !childIds.has(t.id)),
+      hiddenEnabled: enabledAll.filter((t) => childIds.has(t.id)),
+    };
+  }
+  // 未折叠：子项保持自然位置，行尾带「共用」胶囊说明安装位。
+  return { fold, node, children, enabled: enabledAll, disabled, hiddenEnabled: [] };
+}
+
+/** 节点行路径旁的徽章：中央仓库冲突警告（命中时必须先改配置）+「支持
+ *  N 个 Agent」展开胶囊（无论折叠开关，节点行始终能查看/配置关联）。
+ *  关联名额定死 = 已知读 ~/.agents/skills 的 Agent，不提供手动添加。 */
+function nodeBadges(tgt: AgentTarget, open: boolean): string {
+  let html = "";
+  if (looseEq(getVaultPath(), tgt.skills_dir)) {
+    html += ` <button class="tgt-extra-badge tgt-vault-warn" data-vault-warn title="这个目录同时是中央仓库，无法向它安装 —— 请先在设置里更改中央仓库路径">⚠ 中央仓库冲突</button>`;
+  }
+  const n = linkedChildren(tgt.id, store.get().targets).length;
+  html += ` <button class="tgt-link-pill" data-linked-pill data-open="${open}" title="展开/收起支持的 Agent 列表">支持 ${n} 个 Agent<span class="icon" data-icon="chevronRight" data-size="12"></span></button>`;
+  return html;
+}
 
 /**
  * 启停并按规则归位：启用 → 已启用块末尾；停用 → 未启用块最前。
@@ -86,10 +163,11 @@ async function setTargetEnabled(id: string, enabled: boolean): Promise<void> {
   await store.refresh();
 }
 
-/** 已启用列表内拖拽落点：重排已启用块，未启用块整体保持在其后。 */
-async function reorderEnabled(orderedEnabledIds: string[]): Promise<void> {
+/** 已启用列表内拖拽落点：重排已启用块（折叠隐去的子项按原相对顺序占位
+ *  其后），未启用块整体保持在其后。 */
+async function reorderEnabled(orderedEnabledIds: string[], hiddenEnabledIds: string[] = []): Promise<void> {
   const disabledIds = store.get().targets.filter((t) => !t.enabled).map((t) => t.id);
-  await api.reorderTargets([...orderedEnabledIds, ...disabledIds]);
+  await api.reorderTargets([...orderedEnabledIds, ...hiddenEnabledIds, ...disabledIds]);
   await store.refresh();
 }
 
@@ -380,6 +458,9 @@ export function renderTargets(mount: HTMLElement): void {
   let viewMode: TargetsView = loadView();
   // 停用操作后自动展开「未启用」面板，让用户看到它落到最上面。
   let openDisabledPanel = false;
+  // 折叠模式下共享目录节点行就地展开的关联列表（不跨重绘记忆展开态也无妨，
+  // 但拖拽/启停会触发重绘，保留状态体验更稳）。
+  let linkedOpen = false;
 
   // 计数只在本页进入时扫一次磁盘；store 重绘复用缓存，不重复扫描。
   let counts: Map<string, KindCounts> | null = null;
@@ -442,8 +523,8 @@ export function renderTargets(mount: HTMLElement): void {
     });
     view.append(head);
 
-    const enabledTargets = snap.targets.filter((t) => t.enabled);
-    const disabledTargets = snap.targets.filter((t) => !t.enabled);
+    const { enabled: enabledTargets, disabled: disabledTargets } =
+      computeVisible(snap.targets);
 
     // ---- 已启用区块 ----
     const enabledSection = document.createElement("section");
@@ -458,7 +539,11 @@ export function renderTargets(mount: HTMLElement): void {
     } else {
       const host = document.createElement("div");
       host.className = viewMode === "cards" ? "tcard-grid" : "src-list";
-      enabledTargets.forEach((t, i) => host.append(renderTarget(t, i, viewMode === "list")));
+      enabledTargets.forEach((t, i) => {
+        host.append(renderTarget(t, i, viewMode === "list" && !t.is_shared_dir));
+        // 节点行可就地展开关联列表（两种显示模式都可用）。
+        if (t.is_shared_dir && linkedOpen) host.append(renderLinkedList(t));
+      });
       enabledSection.append(host);
     }
     view.append(enabledSection);
@@ -479,7 +564,11 @@ export function renderTargets(mount: HTMLElement): void {
       `;
       const list = document.createElement("div");
       list.className = "src-list";
-      disabledTargets.forEach((t) => list.append(renderDisabledRow(t)));
+      disabledTargets.forEach((t) => {
+        list.append(renderDisabledRow(t));
+        // 节点落在未启用面板时关联列表同样可达（折叠模式下这是唯一入口）。
+        if (t.is_shared_dir && linkedOpen) list.append(renderLinkedList(t));
+      });
       panel.append(list);
       view.append(panel);
     }
@@ -540,6 +629,46 @@ export function renderTargets(mount: HTMLElement): void {
         }
       });
     });
+    // 「共用」胶囊：跳到共享目录节点（agent-skills 页）
+    view.querySelectorAll<HTMLButtonElement>("[data-shared-jump]").forEach((el) => {
+      el.addEventListener("click", (event) => {
+        event.stopPropagation();
+        location.hash = `#/agent-skills/${encodeURIComponent(el.dataset.sharedJump!)}`;
+      });
+    });
+    // 节点行的「关联 N 个 Agent」胶囊：就地展开/收起关联列表
+    view.querySelectorAll<HTMLButtonElement>("[data-linked-pill]").forEach((el) => {
+      el.addEventListener("click", (event) => {
+        event.stopPropagation();
+        linkedOpen = !linkedOpen;
+        paint();
+      });
+    });
+    // 节点行的中央仓库冲突警告：跳设置页改路径
+    view.querySelectorAll<HTMLButtonElement>("[data-vault-warn]").forEach((el) => {
+      el.addEventListener("click", (event) => {
+        event.stopPropagation();
+        location.hash = "#/settings/general";
+      });
+    });
+    // 关联列表里的「解除关联」：恢复用自己的目录接收安装
+    view.querySelectorAll<HTMLButtonElement>("[data-unlink]").forEach((button) => {
+      button.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        const id = button.dataset.unlink!;
+        const target = store.get().targets.find((t) => t.id === id);
+        if (!target) return;
+        button.disabled = true;
+        try {
+          await api.setTargetLink(id, null);
+          await store.refresh();
+          toast(`已解除「${target.name}」的关联，安装恢复落它自己的目录`, "success");
+        } catch (error) {
+          toast(`解除关联失败：${error}`, "error");
+          button.disabled = false;
+        }
+      });
+    });
   }
 
   // ------------------------------------------------------------------
@@ -576,12 +705,16 @@ export function renderTargets(mount: HTMLElement): void {
         if (!dragId || dragId === row.dataset.tid) return;
         const dragged = dragId;
         dragId = null;
-        const ids = store.get().targets.filter((t) => t.enabled).map((t) => t.id);
+        // 只排可见的已启用行（节点固定第一、不参与拖拽）；折叠隐去的子项
+        // 按原相对顺序跟在后面，未启用块再其后。
+        const vis = computeVisible(store.get().targets);
+        const ids = vis.enabled.filter((t) => !t.is_shared_dir).map((t) => t.id);
+        if (!ids.includes(dragged) || !ids.includes(row.dataset.tid!)) return;
         ids.splice(ids.indexOf(dragged), 1);
         const at = ids.indexOf(row.dataset.tid!);
         ids.splice(before ? at : at + 1, 0, dragged);
         try {
-          await reorderEnabled(ids);
+          await reorderEnabled(ids, vis.hiddenEnabled.map((t) => t.id));
         } catch (error) {
           toast(`排序失败：${error}`, "error");
         }
@@ -596,22 +729,30 @@ export function renderTargets(mount: HTMLElement): void {
     const el = document.createElement("div");
     el.className = viewMode === "cards" ? "tcard__stats" : "src-row__stats";
     const c = counts?.get(tgt.id);
-    el.innerHTML = KIND_CHIPS.map(({ kind, label, hint }) => {
-      const n = c ? c[kind] : null;
-      const title = c ? `${label}：${hint}` : "扫描中…";
-      const zero = n === 0;
-      return `
-        <button class="stat-chip stat-chip--${kind}${zero ? " stat-chip--zero" : ""}"
-                data-kind="${kind}" data-target="${escapeHtml(tgt.id)}"
-                title="${escapeHtml(title)}" ${n === null || zero ? "disabled" : ""}>
-          <span class="stat-chip__dot"></span>${label}
-          <span class="stat-chip__num">${n ?? "·"}</span>
-        </button>`;
-    }).join("");
+    const loading = c ? "" : "扫描中…";
+    const chip = (group: string, key: string, cls: string, label: string, n: number | null, hint: string, zero: boolean) => `
+      <button class="stat-chip stat-chip--${cls}${zero ? " stat-chip--zero" : ""}"
+              data-stat="${group}" data-key="${key}" data-target="${escapeHtml(tgt.id)}"
+              title="${escapeHtml(c ? hint : loading)}" ${n === null || zero ? "disabled" : ""}>
+        <span class="stat-chip__dot"></span>${label}
+        <span class="stat-chip__num">${n ?? "·"}</span>
+      </button>`;
+    el.innerHTML =
+      FORM_CHIPS.map(({ form, label, hint }) =>
+        chip("form", form, form, label, c ? (form === "symlink" ? c.symlink : c.local) : null, hint, c ? (form === "symlink" ? c.symlink : c.local) === 0 : false),
+      ).join("") +
+      MANAGED_CHIPS.map(({ managed, label, hint }) =>
+        chip("managed", managed, managed === "yes" ? "managed" : "unmanaged", label, c ? (managed === "yes" ? c.managed : c.total - c.managed) : null, hint, c ? (managed === "yes" ? c.managed : c.total - c.managed) === 0 : false),
+      ).join("");
     for (const b of el.querySelectorAll<HTMLButtonElement>(".stat-chip:not([disabled])")) {
       b.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        location.hash = `#/agent-skills/${encodeURIComponent(b.dataset.target!)}?kind=${b.dataset.kind}`;
+        const params = new URLSearchParams(
+          b.dataset.stat === "form"
+            ? { form: b.dataset.key! }
+            : { managed: b.dataset.key! },
+        );
+        location.hash = `#/agent-skills/${encodeURIComponent(b.dataset.target!)}?${params}`;
       });
     }
     return el;
@@ -628,16 +769,22 @@ export function renderTargets(mount: HTMLElement): void {
     if (!isCard && draggable) el.draggable = true;
     el.style.cursor = "pointer";
 
+    // 共享目录节点的开关是这批关联 Agent 的安装总开关：停用后果写明白。
+    const switchTip = tgt.is_shared_dir
+      ? `${tgt.enabled ? "停用" : "启用"} ${escapeHtml(tgt.name)}；停用后，关联的 ${linkedChildren(tgt.id, store.get().targets).length} 个 Agent 也不再接收安装`
+      : `${tgt.enabled ? "停用" : "启用"} ${escapeHtml(tgt.name)}`;
     const tools = document.createElement("div");
     tools.className = isCard ? "tcard__tools" : "src-row__actions";
     tools.innerHTML = `
       <button class="switch ${tgt.enabled ? "is-on" : ""}" data-toggle="${escapeHtml(tgt.id)}"
-              role="switch" aria-checked="${tgt.enabled}" title="${tgt.enabled ? "停用" : "启用"} ${escapeHtml(tgt.name)}">
+              role="switch" aria-checked="${tgt.enabled}" title="${switchTip}">
         <span class="switch__thumb"></span>
       </button>
       <button class="btn btn--ghost btn--icon" data-edit="${escapeHtml(tgt.id)}" title="编辑名称与技能目录"><span data-icon="edit" data-size="13"></span></button>
       ${isCustomTarget(tgt) ? `<button class="btn btn--ghost btn--icon" data-remove="${escapeHtml(tgt.id)}" title="移除这个自定义目标"><span data-icon="delete" data-size="13"></span></button>` : ""}
     `;
+
+    const pathHtml = `${escapeHtml(tildePath(tgt.skills_dir))}${extrasBadge(tgt)}${tgt.is_shared_dir ? nodeBadges(tgt, linkedOpen) : sharedBadge(tgt)}`;
 
     if (isCard) {
       const headEl = document.createElement("div");
@@ -648,7 +795,7 @@ export function renderTargets(mount: HTMLElement): void {
       const path = document.createElement("div");
       path.className = "tcard__path";
       path.title = tgt.skills_dir;
-      path.innerHTML = `${escapeHtml(tildePath(tgt.skills_dir))}${extrasBadge(tgt)}`;
+      path.innerHTML = pathHtml;
       el.append(path);
       el.append(renderStats(tgt));
     } else {
@@ -657,7 +804,7 @@ export function renderTargets(mount: HTMLElement): void {
         <div class="src-row__idx">${String(i + 1).padStart(2, "0")}</div>
         <div class="src-row__main">
           <h3 class="src-row__name src-row__name--agent">${agentIconMarkup(tgt.id, tgt.name, "agent-icon--row")}<span>${escapeHtml(tgt.name)}</span></h3>
-          <div class="src-row__path">${escapeHtml(tildePath(tgt.skills_dir))}${extrasBadge(tgt)}</div>
+          <div class="src-row__path">${pathHtml}</div>
         </div>
       `;
       el.append(renderStats(tgt));
@@ -682,7 +829,7 @@ export function renderTargets(mount: HTMLElement): void {
       <div class="src-row__idx"></div>
       <div class="src-row__main">
         <h3 class="src-row__name src-row__name--agent">${agentIconMarkup(tgt.id, tgt.name, "agent-icon--row")}<span>${escapeHtml(tgt.name)}</span></h3>
-        <div class="src-row__path">${escapeHtml(tildePath(tgt.skills_dir))}${extrasBadge(tgt)}</div>
+        <div class="src-row__path">${escapeHtml(tildePath(tgt.skills_dir))}${extrasBadge(tgt)}${tgt.is_shared_dir ? nodeBadges(tgt, linkedOpen) : sharedBadge(tgt)}</div>
       </div>
       <div class="src-row__actions">
         <span class="settings-agent-row__state is-muted">${tgt.detected ? "已停用" : "未安装"}</span>
@@ -694,6 +841,50 @@ export function renderTargets(mount: HTMLElement): void {
       </div>
     `;
     return el;
+  }
+
+  // ------------------------------------------------------------------
+  // 共享目录节点的关联列表（就地展开）。关联名额定死（后端默认关联
+  // 迁移维护），这里只提供查看/启停/编辑/解除关联。
+  // ------------------------------------------------------------------
+  function renderLinkedList(node: AgentTarget): HTMLElement {
+    const wrap = document.createElement("div");
+    wrap.className = "tgt-link-list";
+    if (viewMode === "cards") wrap.style.gridColumn = "1 / -1";
+    const children = linkedChildren(node.id, store.get().targets);
+    if (children.length === 0) {
+      wrap.insertAdjacentHTML("beforeend",
+        `<div class="tgt-link-row" style="cursor:default;color:var(--ink-mute)">还没有关联的 Agent —— 兼容 ~/.agents/skills 的 Agent 会在检测到后自动关联到这里。</div>`);
+    }
+    for (const c of children) {
+      const n = counts?.get(c.id)?.total;
+      const row = document.createElement("div");
+      row.className = "tgt-link-row";
+      // 折叠时关联子项不出现在 Agents 列表里，启停也收在这行：开关随
+      // wireSwitches 的 data-toggle 全局绑定走同一个启停口径。
+      row.innerHTML = `
+        <div class="src-row__main">
+          <h3 class="src-row__name src-row__name--agent">${agentIconMarkup(c.id, c.name, "agent-icon--row")}<span>${escapeHtml(c.name)}</span></h3>
+          <div class="src-row__path" title="该 Agent 自己的目录（只观察，不接收安装）">${escapeHtml(tildePath(c.skills_dir))} · ${n ?? "…"} 个技能</div>
+        </div>
+        <div class="src-row__actions">
+          <span class="settings-agent-row__state is-muted">${c.enabled ? (c.detected ? "已启用" : "未检测到") : "已停用"}</span>
+          <button class="switch ${c.enabled ? "is-on" : ""}" data-toggle="${escapeHtml(c.id)}"
+                  role="switch" aria-checked="${c.enabled}"
+                  title="${c.enabled ? "停用" : "启用"} ${escapeHtml(c.name)}">
+            <span class="switch__thumb"></span>
+          </button>
+          <button class="btn btn--ghost btn--icon" data-edit="${escapeHtml(c.id)}" title="编辑名称与技能目录"><span data-icon="edit" data-size="13"></span></button>
+          <button class="btn btn--ghost btn--sm" data-unlink="${escapeHtml(c.id)}" title="解除关联：安装恢复落它自己的目录">解除关联</button>
+        </div>
+      `;
+      row.addEventListener("click", () => {
+        location.hash = `#/agent-skills/${encodeURIComponent(c.id)}`;
+      });
+      wrap.append(row);
+    }
+    paintIcons(wrap);
+    return wrap;
   }
 
   paint();

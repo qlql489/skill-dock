@@ -156,8 +156,8 @@ export const api = {
       req: { source_id: sourceId, target_id: "" },
     }),
 
-  deleteSourceGroup: (sourceId: string) =>
-    invoke<number>("delete_source_group", { sourceId }),
+  uninstallSourceGroupAll: (sourceId: string) =>
+    invoke<{ removed: number; failed: string[] }>("uninstall_source_group_all", { sourceId }),
 
   setSourceMode: (sourceId: string, mode: "flat" | "grouped") =>
     invoke<void>("set_source_mode", { req: { source_id: sourceId, mode } }),
@@ -223,6 +223,10 @@ export const api = {
   localSkillMeta: (rootPath: string) =>
     invoke<LocalSkillMeta>("local_skill_meta", { rootPath }),
 
+  /** 删除本机 skill：移除所有指向它的软链 + 真实目录进废纸篓。返回移除的软链数。 */
+  deleteLocalSkill: (realPath: string) =>
+    invoke<number>("delete_local_skill", { realPath }),
+
   reorderTargets: (orderedIds: string[]) =>
     invoke<void>("reorder_targets", { orderedIds }),
 
@@ -232,6 +236,14 @@ export const api = {
   getAddDefaultInstallTargets: () => invoke<boolean>("get_add_default_install_targets"),
   setAddDefaultInstallTargets: (enabled: boolean) =>
     invoke<void>("set_add_default_install_targets", { enabled }),
+
+  getShowLinkedAgents: () => invoke<boolean>("get_show_linked_agents"),
+  setShowLinkedAgents: (enabled: boolean) =>
+    invoke<void>("set_show_linked_agents", { enabled }),
+
+  /** 关联/解除关联到共享目录节点；nodeId=null 解除。返回更新后的 target。 */
+  setTargetLink: (id: string, nodeId: string | null) =>
+    invoke<AgentTarget>("set_target_link", { id, nodeId }),
 
   /** 收编默认目的地（中央仓库）。返回生效路径（配置值或内置默认）。 */
   getVaultPath: () => invoke<string>("get_vault_path"),

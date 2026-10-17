@@ -12,6 +12,7 @@ import { toast } from "../toast";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { openModal } from "../modal";
 import { agentIconMarkup, paintAgentIcons } from "../agent-icons";
+import { installationTargets } from "../targets-links";
 import { escapeHtml } from "./library";
 
 /** 由 id 稳定生成一个 HSL 色相。 */
@@ -137,7 +138,8 @@ export function openComboEditor(groupId: string | null): void {
   const snap = store.get();
   const group = groupId ? (snap.groups ?? []).find((g) => g.id === groupId) : null;
   const memberIds = new Set(group?.skill_ids ?? []);
-  const enabledTargets = snap.targets.filter((t) => t.enabled);
+  // 安装位口径：节点启用时关联子项折叠进共享节点，矩阵不出现幽灵格子。
+  const enabledTargets = installationTargets(snap);
 
   const body = document.createElement("div");
   body.innerHTML = `

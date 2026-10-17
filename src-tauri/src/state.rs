@@ -150,6 +150,20 @@ pub struct AgentTarget {
     /// disable (we only auto-enable targets the user has never touched).
     #[serde(default)]
     pub user_touched: bool,
+    /// true = 这个目标代表一个「多个 Agent 共读的技能目录」节点，不对应
+    /// 某个具体 Agent。全库当前只有一个：`agents-shared`（~/.agents/skills）。
+    /// `#[serde(default)]` keeps old state.json files loading as false.
+    #[serde(default)]
+    pub is_shared_dir: bool,
+    /// 本目标关联到哪个共享目录节点。None = 独立 Agent，安装落自己的默认
+    /// 目录；Some(node) = 安装位交给节点（见 `symlinks::install` 的解析），
+    /// 自己的目录降级为只观察。关联关系只存子项一侧，单一事实来源。
+    #[serde(default)]
+    pub linked_to: Option<String>,
+    /// 用户是否手动改过关联（含解除）。置位后默认关联迁移不再覆盖，
+    /// 沿用 `user_touched` 的纪律。`#[serde(default)]` for old state.json.
+    #[serde(default)]
+    pub link_touched: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +228,10 @@ pub struct UiPrefs {
     /// 默认位于应用数据目录的 `skills` 子目录。写入时由后端展开 `~` 并存绝对路径。
     #[serde(default)]
     pub vault_path: String,
+    /// Agents 页是否把关联到共享目录节点的 Agent 单列展示。默认 true =
+    /// 升级后观感不变；false = 关联子项折叠进节点的关联列表。
+    #[serde(default = "default_true")]
+    pub show_linked_agents: bool,
 }
 
 fn default_true() -> bool {
@@ -300,22 +318,15 @@ impl AppState {
             }
         }
 
-        // Migrate the codex target: it used to be named "Codex CLI" pointing
-        // at ~/.codex/skills/. It now shares the central vault ~/.agents/skills/
-        // (the same dir `is_shared_skill` treats as the vault root) and is
-        // renamed to just "Codex". Only rewrites targets that still hold the
-        // old values, so manual user edits to skills_dir are preserved.
+        // Migrate the codex target's legacy display name ("Codex CLI" →
+        // "Codex"). Its skills_dir used to be migrated onto the shared dir
+        // ~/.agents/skills/ here; since the dir became a shared node
+        // (agents-shared) the reverse migration below owns that path — only
+        // the rename survives.
         if let Some(home) = dirs::home_dir() {
-            let old_codex_dir = home.join(".codex/skills/");
-            let new_codex_dir = home.join(".agents/skills/");
             for t in inner.targets.iter_mut() {
-                if t.id == "codex" {
-                    if t.name == "Codex CLI" {
-                        t.name = "Codex".to_string();
-                    }
-                    if t.skills_dir == old_codex_dir {
-                        t.skills_dir = new_codex_dir.clone();
-                    }
+                if t.id == "codex" && t.name == "Codex CLI" {
+                    t.name = "Codex".to_string();
                 }
             }
 
@@ -340,6 +351,127 @@ impl AppState {
         let added_builtin_targets = ensure_builtin_targets(&mut inner.targets);
         if added_builtin_targets > 0 {
             log::info!("state: added {added_builtin_targets} missing built-in target(s)");
+        }
+
+        // ---- 共享目录节点（agents-shared）迁移 ----
+        // `~/.agents/skills` 从「codex 独占」升级为共享目录节点：安装位归
+        // 节点，已知兼容该目录的 Agent 默认关联到它。三步都幂等：
+        // 1) 独占目录改挂：非节点目标的 skills_dir 落在共享目录上的（历史
+        //    版本把 codex 指到了这里），改回自己的内置默认并关联节点；
+        // 2) 台账改指：非节点目标名下、软链落在共享目录里的安装记录改挂到
+        //    节点名下，否则 reconcile 会把健在的软链误报成 missing；
+        // 3) 默认关联：已知兼容 ~/.agents/skills 的 Agent，目录仍是内置
+        //    默认且用户没改过关联的，自动关联（link_touched 挡住手动解除的）。
+        if let Some(home) = dirs::home_dir() {
+            let shared_dir = home.join(".agents/skills/");
+            let has_node = inner
+                .targets
+                .iter()
+                .any(|t| t.id == "agents-shared" && t.is_shared_dir);
+            if has_node {
+                let defaults = default_targets();
+
+                // 节点更名：「通用技能目录」→「通用skills目录」。只在仍是
+                // 旧默认名时改，用户自定义过名称的不动。
+                if let Some(node) = inner.targets.iter_mut().find(|t| t.id == "agents-shared") {
+                    if node.name == "通用技能目录" {
+                        node.name = "通用skills目录".to_string();
+                    }
+                }
+
+                // 1) 独占目录改挂。
+                for t in inner.targets.iter_mut() {
+                    if t.is_shared_dir || t.skills_dir != shared_dir {
+                        continue;
+                    }
+                    let Some(builtin) = defaults.iter().find(|d| d.id == t.id) else {
+                        continue; // 自定义目标推不出默认目录，保持原样
+                    };
+                    if builtin.skills_dir == t.skills_dir {
+                        continue;
+                    }
+                    log::info!(
+                        "state: shared-dir migration: '{}' skills_dir {} -> {}",
+                        t.id,
+                        t.skills_dir.display(),
+                        builtin.skills_dir.display()
+                    );
+                    t.skills_dir = builtin.skills_dir.clone();
+                    t.linked_to = Some("agents-shared".to_string());
+                    t.link_touched = true;
+                }
+
+                // 仍占着共享目录的目标（改挂失败的边缘情况）：它们的台账
+                // 不动，目录还是它们自己的。
+                let still_on_shared: BTreeSet<String> = inner
+                    .targets
+                    .iter()
+                    .filter(|t| !t.is_shared_dir && t.skills_dir == shared_dir)
+                    .map(|t| t.id.clone())
+                    .collect();
+
+                // 2) 台账改指。
+                let mut repointed = 0usize;
+                for inst in inner.installations.iter_mut() {
+                    if inst.link_path.starts_with(&shared_dir)
+                        && !still_on_shared.contains(&inst.target_id)
+                        && inst.target_id != "agents-shared"
+                    {
+                        inst.target_id = "agents-shared".to_string();
+                        repointed += 1;
+                    }
+                }
+                if repointed > 0 {
+                    log::info!(
+                        "state: shared-dir migration: repointed {repointed} installation record(s) to 'agents-shared'"
+                    );
+                }
+
+                // 3) 默认关联（名单定死 = 已知读 ~/.agents/skills 的 Agent，
+                //    不提供手动添加入口）。
+                const DEFAULT_LINKED: &[&str] = &[
+                    "codex",
+                    "zcode",
+                    "deepseek-harness",
+                    "cursor",
+                    "github-copilot",
+                    "gemini-cli",
+                    "opencode",
+                    "windsurf",
+                    "kimi-code",
+                    "qwen",
+                    "openclaw",
+                    "mimo",
+                ];
+                let mut linked = 0usize;
+                for t in inner.targets.iter_mut() {
+                    if t.is_shared_dir || t.link_touched || t.linked_to.is_some() {
+                        continue;
+                    }
+                    if !DEFAULT_LINKED.contains(&t.id.as_str()) {
+                        continue;
+                    }
+                    let still_default = defaults
+                        .iter()
+                        .find(|d| d.id == t.id)
+                        .map(|d| d.skills_dir == t.skills_dir)
+                        .unwrap_or(false);
+                    if !still_default {
+                        continue; // 目录被用户改过：不默认关联
+                    }
+                    t.linked_to = Some("agents-shared".to_string());
+                    linked += 1;
+                }
+                if linked > 0 {
+                    log::info!(
+                        "state: shared-dir migration: default-linked {linked} agent(s) to 'agents-shared'"
+                    );
+                }
+
+                // 节点展示位固定第一：老配置里节点是 ensure_builtin_targets
+                // 追加在尾部的，这里一次性稳定提升到最前（其余相对顺序不变）。
+                inner.targets.sort_by_key(|t| !t.is_shared_dir);
+            }
         }
 
         Ok(Self {
@@ -399,14 +531,65 @@ pub fn default_targets() -> Vec<AgentTarget> {
         tag: tag.map(String::from),
         detected: false,
         user_touched: false,
+        is_shared_dir: false,
+        linked_to: None,
+        link_touched: false,
     };
 
     vec![
+        // 通用skills目录节点：多个 Agent 共读 ~/.agents/skills，安装位统一
+        // 由节点接收（symlinks::install 按关联解析重定向）。
+        AgentTarget {
+            id: "agents-shared".to_string(),
+            name: "通用skills目录".to_string(),
+            skills_dir: home.join(".agents/skills/"),
+            extra_dirs: Vec::new(),
+            enabled: true,
+            description: "多个 Agent 共读的标准技能目录".to_string(),
+            tag: None,
+            detected: false,
+            user_touched: false,
+            is_shared_dir: true,
+            linked_to: None,
+            link_touched: false,
+        },
         make("claude-code", "Claude Code", "~/.claude/skills/", "Anthropic Claude Code", Some("anthropic"), true),
-        make("codex", "Codex", "~/.agents/skills/", "OpenAI Codex CLI", Some("openai"), true),
-        // ZCode CLI 从 ~/.zcode/skills/ 加载技能（图标 public/agent-icons/zcode.svg）。
-        make("zcode", "ZCode", "~/.zcode/skills/", "Z.ai ZCode CLI", Some("zai"), true),
-        make("deepseek-harness", "DeepSeek Harness", "~/.dsh/skills/", "DeepSeek Harness", Some("deepseek"), false),
+        // Codex 与 Cursor / Copilot / Gemini CLI 等一样读 ~/.agents/skills，
+        // 通过 linked_to 关联节点（load() 的默认关联迁移负责老配置改挂），
+        // 自己的默认目录保留为 ~/.codex/skills 作回落。
+        make("codex", "Codex", "~/.codex/skills/", "OpenAI Codex CLI", Some("openai"), true),
+        // ZCode CLI 同样以 ~/.agents/skills 为技能根（本机实测），默认关联
+        // 共享节点；~/.zcode/skills 保留为回落目录。
+        AgentTarget {
+            id: "zcode".to_string(),
+            name: "ZCode".to_string(),
+            skills_dir: home.join(".zcode/skills/"),
+            extra_dirs: Vec::new(),
+            enabled: true,
+            description: "Z.ai ZCode CLI".to_string(),
+            tag: Some("zai".to_string()),
+            detected: false,
+            user_touched: false,
+            is_shared_dir: false,
+            linked_to: Some("agents-shared".to_string()),
+            link_touched: false,
+        },
+        // DeepSeek Harness 同样读 ~/.agents/skills，默认关联共享节点；
+        // ~/.dsh/skills 保留为回落目录。
+        AgentTarget {
+            id: "deepseek-harness".to_string(),
+            name: "DeepSeek Harness".to_string(),
+            skills_dir: home.join(".dsh/skills/"),
+            extra_dirs: Vec::new(),
+            enabled: false,
+            description: "DeepSeek Harness".to_string(),
+            tag: Some("deepseek".to_string()),
+            detected: false,
+            user_touched: false,
+            is_shared_dir: false,
+            linked_to: Some("agents-shared".to_string()),
+            link_touched: false,
+        },
         make("minimax", "MiniMax Agents", "~/.minimax/agents/", "MiniMax agent root", Some("minimax"), true),
         make("minimax-builtin", "MiniMax Builtins", "~/.minimax/.builtin-skills/", "MiniMax built-in skills (read-only recommended)", Some("minimax"), false),
         make("trae", "Trae", "~/.trae/skills/", "Trae IDE", Some("bytedance"), false),
@@ -443,6 +626,22 @@ pub fn default_targets() -> Vec<AgentTarget> {
         make("augment", "Augment", "~/.augment/skills/", "Augment Code", None, false),
         make("junie", "Junie", "~/.junie/skills/", "JetBrains Junie", None, false),
         make("deepagents", "DeepAgents", "~/.deepagents/agent/skills/", "LangChain DeepAgents", None, false),
+        // MiMo：官方 README 明示 .agents/skills 与 ~/.agents/skills 是兼容
+        // 发现根，默认关联共享节点；自己的目录仅用于观察。
+        AgentTarget {
+            id: "mimo".to_string(),
+            name: "MiMo".to_string(),
+            skills_dir: home.join(".config/mimocode/skills/"),
+            extra_dirs: Vec::new(),
+            enabled: true,
+            description: "Xiaomi MiMo Code / 桌面版".to_string(),
+            tag: Some("xiaomi".to_string()),
+            detected: false,
+            user_touched: false,
+            is_shared_dir: false,
+            linked_to: Some("agents-shared".to_string()),
+            link_touched: false,
+        },
     ]
 }
 
@@ -488,6 +687,9 @@ mod tests {
             tag: Some("custom".into()),
             detected: true,
             user_touched: true,
+            is_shared_dir: false,
+            linked_to: None,
+            link_touched: false,
         };
         let mut persisted = PersistedState::current();
         persisted.targets.push(custom.clone());
@@ -517,6 +719,128 @@ mod tests {
         assert_eq!(loaded_custom.user_touched, custom.user_touched);
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn load_migrates_shared_dir_owner_to_node_repoints_ledger_and_links_defaults() {
+        let root = unique_test_dir();
+        let home = dirs::home_dir().expect("test home directory");
+        let shared_dir = home.join(".agents/skills/");
+
+        // 老配置快照：codex 独占共享目录并名下挂着安装记录；cursor 目录
+        // 还是内置默认、没动过关联；claude-code 被用户手动解除过关联。
+        let mut persisted = PersistedState::current();
+        let mut mk = |id: &str, dir: &std::path::Path, link_touched: bool| AgentTarget {
+            id: id.into(),
+            name: id.into(),
+            skills_dir: dir.to_path_buf(),
+            extra_dirs: Vec::new(),
+            enabled: true,
+            description: String::new(),
+            tag: None,
+            detected: true,
+            user_touched: true,
+            is_shared_dir: false,
+            linked_to: None,
+            link_touched,
+        };
+        persisted.targets.push(mk("codex", &shared_dir, false));
+        persisted.targets.push(mk("cursor", &home.join(".cursor/skills/"), false));
+        persisted.targets.push(mk("claude-code", &home.join(".claude/skills/"), true));
+        persisted.installations.push(Installation {
+            skill_id: "src:foo".into(),
+            target_id: "codex".into(),
+            link_path: shared_dir.join("foo"),
+            installed_at: chrono::Utc::now(),
+            status: "ok".into(),
+        });
+        persisted.installations.push(Installation {
+            skill_id: "src:own".into(),
+            target_id: "cursor".into(),
+            link_path: home.join(".cursor/skills/own"),
+            installed_at: chrono::Utc::now(),
+            status: "ok".into(),
+        });
+        fs::write(root.join("state.json"), serde_json::to_vec(&persisted).unwrap()).unwrap();
+
+        let snap = AppState::load(root.clone()).unwrap().snapshot();
+
+        // 0) 节点展示位固定第一。
+        assert_eq!(snap.targets[0].id, "agents-shared");
+
+        // 1) 改挂：codex 回到内置默认并关联节点；节点本身已补进。
+        let codex = snap.targets.iter().find(|t| t.id == "codex").unwrap();
+        assert_eq!(codex.skills_dir, home.join(".codex/skills"));
+        assert_eq!(codex.linked_to.as_deref(), Some("agents-shared"));
+        assert!(codex.link_touched);
+        let node = snap.targets.iter().find(|t| t.id == "agents-shared").unwrap();
+        assert!(node.is_shared_dir);
+        assert_eq!(node.skills_dir, shared_dir);
+
+        // 2) 台账改指：共享目录下的记录归节点；cursor 自己目录的记录不动。
+        assert_eq!(
+            snap.installations.iter().find(|i| i.skill_id == "src:foo").unwrap().target_id,
+            "agents-shared"
+        );
+        assert_eq!(
+            snap.installations.iter().find(|i| i.skill_id == "src:own").unwrap().target_id,
+            "cursor"
+        );
+
+        // 3) 默认关联：cursor 命中名单且目录未漂移；claude-code 被
+        //    link_touched 挡住。
+        let cursor = snap.targets.iter().find(|t| t.id == "cursor").unwrap();
+        assert_eq!(cursor.linked_to.as_deref(), Some("agents-shared"));
+        assert!(!cursor.link_touched);
+        let claude = snap.targets.iter().find(|t| t.id == "claude-code").unwrap();
+        assert_eq!(claude.linked_to, None);
+
+        // 幂等：原样再 load 一次，结果一致（codex 不再被搬回共享目录）。
+        let snap2 = AppState::load(root.clone()).unwrap().snapshot();
+        let codex2 = snap2.targets.iter().find(|t| t.id == "codex").unwrap();
+        assert_eq!(codex2.skills_dir, home.join(".codex/skills"));
+        assert_eq!(
+            snap2.installations.iter().find(|i| i.skill_id == "src:foo").unwrap().target_id,
+            "agents-shared"
+        );
+        assert_eq!(snap2.targets.len(), snap.targets.len(), "重复 load 不得重复补目标");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn default_targets_contain_shared_node_and_mimo() {
+        let home = dirs::home_dir().expect("test home directory");
+        let node = default_targets()
+            .into_iter()
+            .find(|t| t.id == "agents-shared")
+            .expect("shared node should be a built-in target");
+        assert!(node.is_shared_dir);
+        assert_eq!(node.name, "通用skills目录");
+        assert_eq!(node.skills_dir, home.join(".agents/skills"));
+
+        let zcode = default_targets()
+            .into_iter()
+            .find(|t| t.id == "zcode")
+            .expect("ZCode should be a built-in target");
+        assert_eq!(zcode.linked_to.as_deref(), Some("agents-shared"));
+
+        let dsh = default_targets()
+            .into_iter()
+            .find(|t| t.id == "deepseek-harness")
+            .expect("DeepSeek Harness should be a built-in target");
+        assert_eq!(dsh.linked_to.as_deref(), Some("agents-shared"));
+
+        let mimo = default_targets()
+            .into_iter()
+            .find(|t| t.id == "mimo")
+            .expect("MiMo should be a built-in target");
+        assert_eq!(mimo.skills_dir, home.join(".config/mimocode/skills"));
+        assert_eq!(mimo.linked_to.as_deref(), Some("agents-shared"));
+        assert_eq!(mimo.tag.as_deref(), Some("xiaomi"));
+        // 全库只有一个节点，且节点不关联别的节点。
+        assert_eq!(default_targets().iter().filter(|t| t.is_shared_dir).count(), 1);
+        assert!(node.linked_to.is_none());
     }
 
     fn unique_test_dir() -> PathBuf {

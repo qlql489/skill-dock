@@ -66,6 +66,22 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// 关联解析（只算 id）：目标若关联到一个存在的共享目录节点，返回节点 id；
+/// 节点缺失或不再是共享节点 → 原样返回（回落自己的目录）。install /
+/// uninstall / 预览分类共用这一个口径，保证「装在哪」和「台账记谁」一致。
+pub fn resolve_link_id(state: &PersistedState, target_id: &str) -> String {
+    let Some(t) = state.targets.iter().find(|t| t.id == target_id) else {
+        return target_id.to_string();
+    };
+    let Some(node_id) = t.linked_to.as_deref() else {
+        return target_id.to_string();
+    };
+    match state.targets.iter().find(|n| n.id == node_id && n.is_shared_dir) {
+        Some(node) => node.id.clone(),
+        None => target_id.to_string(),
+    }
+}
+
 pub fn install(
     state: &mut PersistedState,
     skill: &Skill,
@@ -81,6 +97,36 @@ pub fn install(
 
     if !target.enabled {
         anyhow::bail!("target '{}' is disabled", target.name);
+    }
+
+    // 关联解析：安装位交给共享目录节点（台账也记在节点名下）。节点的
+    // 开关就是这批关联 Agent 的安装总开关——停用时报错而不是悄悄回落，
+    // 避免「以为装了、Agent 却看不到」。
+    let effective_id = resolve_link_id(state, target_id);
+    if effective_id != target.id {
+        let node = state
+            .targets
+            .iter()
+            .find(|t| t.id == effective_id)
+            .context("linked shared node vanished")?;
+        if !node.enabled {
+            anyhow::bail!(
+                "「{}」未启用：{} 的安装位由它接管，请先在 Agents 页启用它",
+                node.name,
+                target.name
+            );
+        }
+        // 风险护栏：共享目录同时被配置为中央仓库时拒绝安装——两套软链
+        // 语义会在同一目录里打架。
+        if let Some(vault) = crate::discover::effective_vault_dir(&state.ui.vault_path) {
+            if same_dir(&vault, &node.skills_dir) {
+                anyhow::bail!(
+                    "这个目录同时是中央仓库（{}），请先在设置里更改中央仓库路径",
+                    node.skills_dir.display()
+                );
+            }
+        }
+        return install(state, skill, &effective_id, policy);
     }
 
     // Installs always land in the DEFAULT dir (element 0 of all_dirs); extra
@@ -192,11 +238,24 @@ fn create_symlink(link_path: &Path, dest: &Path) -> Result<()> {
 }
 
 pub fn uninstall(state: &mut PersistedState, skill_id: &str, target_id: &str) -> Result<()> {
-    let inst = state
-        .installations
-        .iter()
-        .find(|i| i.skill_id == skill_id && i.target_id == target_id)
-        .cloned()
+    // 关联解析只看台账：优先按解析后的安装位（节点）找记录；找不到再回
+    // 落传入 id 本名的记录（关联前留在目标自己目录里的旧链接仍可拆除）。
+    let effective_id = resolve_link_id(state, target_id);
+    let find_record = |tid: &str| {
+        state
+            .installations
+            .iter()
+            .find(|i| i.skill_id == skill_id && i.target_id == tid)
+            .cloned()
+    };
+    let inst = find_record(&effective_id)
+        .or_else(|| {
+            if effective_id == target_id {
+                None
+            } else {
+                find_record(target_id)
+            }
+        })
         .context("installation not found")?;
 
     if inst.link_path.symlink_metadata().is_ok() {
@@ -208,7 +267,7 @@ pub fn uninstall(state: &mut PersistedState, skill_id: &str, target_id: &str) ->
         }
     }
 
-    state.installations.retain(|i| !(i.skill_id == skill_id && i.target_id == target_id));
+    state.installations.retain(|i| !(i.skill_id == skill_id && i.target_id == inst.target_id));
     Ok(())
 }
 
@@ -497,6 +556,9 @@ mod tests {
             tag: None,
             detected: true,
             user_touched: false,
+            is_shared_dir: false,
+            linked_to: None,
+            link_touched: false,
         });
         for sk in skills {
             s.skills.insert(sk.id.clone(), sk.clone());
@@ -624,6 +686,9 @@ mod tests {
             tag: None,
             detected: true,
             user_touched: false,
+            is_shared_dir: false,
+            linked_to: None,
+            link_touched: false,
         });
         for (name, sid) in [("gone", "s-gone"), ("clob", "s-clob"), ("alive", "s-alive")] {
             st.installations.push(Installation {
@@ -741,6 +806,146 @@ mod tests {
             .collect();
         assert!(ledger.contains(&("test-source:myskill".into(), true)));
         assert!(ledger.contains(&("test-source:handmade".into(), true)));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // ---- 关联解析（共享目录节点）----
+
+    /// node（共享目录节点）+ child（关联到 node 的普通 Agent）。
+    fn make_linked_state(node_dir: &Path, child_dir: &Path, node_enabled: bool) -> PersistedState {
+        let mut s = PersistedState::default();
+        s.targets.push(crate::state::AgentTarget {
+            id: "node".into(),
+            name: "通用skills目录".into(),
+            skills_dir: node_dir.to_path_buf(),
+            extra_dirs: Vec::new(),
+            enabled: node_enabled,
+            description: String::new(),
+            tag: None,
+            detected: true,
+            user_touched: false,
+            is_shared_dir: true,
+            linked_to: None,
+            link_touched: false,
+        });
+        s.targets.push(crate::state::AgentTarget {
+            id: "child".into(),
+            name: "Child".into(),
+            skills_dir: child_dir.to_path_buf(),
+            extra_dirs: Vec::new(),
+            enabled: true,
+            description: String::new(),
+            tag: None,
+            detected: true,
+            user_touched: false,
+            is_shared_dir: false,
+            linked_to: Some("node".into()),
+            link_touched: true,
+        });
+        s
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_child_installs_into_shared_node_and_ledger_names_node() {
+        let root = tmpdir("link");
+        let node_dir = root.join("shared-skills");
+        let child_dir = root.join("child-skills");
+        let skill_src = root.join("myskill");
+        std::fs::create_dir_all(&skill_src).unwrap();
+
+        let skill = make_skill(&skill_src);
+        let mut st = make_linked_state(&node_dir, &child_dir, true);
+        st.skills.insert(skill.id.clone(), skill.clone());
+
+        // 安装位重定向：软链落在节点目录，台账记节点 id。
+        let inst = install(&mut st, &skill, "child", ConflictPolicy::Fail).unwrap();
+        assert_eq!(inst.target_id, "node");
+        assert_eq!(inst.link_path, node_dir.join("myskill"));
+        assert!(std::fs::symlink_metadata(&inst.link_path).unwrap().file_type().is_symlink());
+        assert!(!child_dir.join("myskill").exists(), "子项自己的目录不接收安装");
+
+        // 幂等：重复安装不产生第二条记录。
+        install(&mut st, &skill, "child", ConflictPolicy::Fail).unwrap();
+        assert_eq!(st.installations.len(), 1);
+
+        // 卸载按同样口径解析：传子项 id 也能拆掉节点名下的链接。
+        uninstall(&mut st, &skill.id, "child").unwrap();
+        assert!(st.installations.is_empty());
+        assert!(std::fs::symlink_metadata(&inst.link_path).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disabled_shared_node_blocks_install_but_uninstall_still_works() {
+        let root = tmpdir("linkoff");
+        let node_dir = root.join("shared-skills");
+        let child_dir = root.join("child-skills");
+        let skill_src = root.join("myskill");
+        std::fs::create_dir_all(&skill_src).unwrap();
+
+        let skill = make_skill(&skill_src);
+        let mut st = make_linked_state(&node_dir, &child_dir, false);
+        st.skills.insert(skill.id.clone(), skill.clone());
+
+        let err = install(&mut st, &skill, "child", ConflictPolicy::Fail)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("未启用"), "节点停用应报总开关错误：{err}");
+
+        // 节点缺失 → 回落子项自己的目录。
+        st.targets.retain(|t| t.id != "node");
+        let inst = install(&mut st, &skill, "child", ConflictPolicy::Fail).unwrap();
+        assert_eq!(inst.target_id, "child");
+        assert_eq!(inst.link_path, child_dir.join("myskill"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_falls_back_to_child_ledger_for_pre_link_records() {
+        let root = tmpdir("linklegacy");
+        let node_dir = root.join("shared-skills");
+        let child_dir = root.join("child-skills");
+        std::fs::create_dir_all(&child_dir).unwrap();
+
+        // 关联前的旧记录：挂在 child 名下、软链在 child 自己的目录里。
+        let old_link = child_dir.join("legacy");
+        std::os::unix::fs::symlink(&root.join("somewhere"), &old_link).unwrap();
+        let mut st = make_linked_state(&node_dir, &child_dir, true);
+        st.installations.push(Installation {
+            skill_id: "s:legacy".into(),
+            target_id: "child".into(),
+            link_path: old_link.clone(),
+            installed_at: Utc::now(),
+            status: "ok".into(),
+        });
+
+        uninstall(&mut st, "s:legacy", "child").unwrap();
+        assert!(st.installations.is_empty());
+        assert!(std::fs::symlink_metadata(&old_link).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn shared_node_vault_conflict_is_rejected() {
+        let root = tmpdir("vaultclash");
+        let node_dir = root.join("shared-skills");
+        let child_dir = root.join("child-skills");
+        let skill_src = root.join("myskill");
+        std::fs::create_dir_all(&skill_src).unwrap();
+
+        let skill = make_skill(&skill_src);
+        let mut st = make_linked_state(&node_dir, &child_dir, true);
+        st.skills.insert(skill.id.clone(), skill.clone());
+        st.ui.vault_path = node_dir.to_string_lossy().to_string();
+
+        let err = install(&mut st, &skill, "child", ConflictPolicy::Fail)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("中央仓库"), "应报中央仓库冲突：{err}");
+        assert!(st.installations.is_empty(), "失败时不得留下安装记录");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

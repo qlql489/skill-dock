@@ -5,7 +5,7 @@
 ## 建议阅读顺序
 
 1. [技能库与来源](./library) — 技能的进出口,最重要的一个页面
-2. [Agents 与安装](./agents) — 安装到哪、怎么装、怎么卸
+2. [Agents 与安装](./agents) — 安装到哪、怎么装、怎么卸;含「通用skills目录」与 Agent 关联
 3. [组合](./combos) — 一组技能一键应用
 4. [本机 skill 管理](./local-skills) — 把已散落的技能收编进库
 5. [技能市场](./market) — 从 skills.sh / SkillHub / ClawHub 发现技能

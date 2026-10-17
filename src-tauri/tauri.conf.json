@@ -44,7 +44,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "REPLACE_WITH_TAURI_UPDATER_PUBKEY",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk3RkYyNTE2NzM1MzE0RDUKUldUVkZGTnpGaVgvbC9iNlVDTXl5QmdTcERIU1lEL29hTWtPTUlTTmVCNEVlV2lNTWYxd1hKdFMK",
       "endpoints": [
         "https://github.com/qlql489/skill-dock/releases/latest/download/latest.json"
       ]

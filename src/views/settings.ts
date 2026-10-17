@@ -7,7 +7,7 @@ import { paintIcons } from "../icon";
 import { store, tildePath } from "../store";
 import { toast } from "../toast";
 import { ACCENT_PRESETS, applyAccentColor, changeAccent, getAccent } from "../appearance";
-import { getAddDefaultInstallTargets, setAddDefaultInstallTargets, getVaultPath, setVaultPath } from "../prefs";
+import { getAddDefaultInstallTargets, setAddDefaultInstallTargets, getShowLinkedAgents, setShowLinkedAgents, getVaultPath, setVaultPath } from "../prefs";
 import { openModal } from "../modal";
 import {
   UPDATER_ENABLED,
@@ -111,6 +111,23 @@ function renderGeneralSection({ body }: SettingsSectionContext): void {
             <span>打开后，添加来源时的「全部安装」步骤会自动勾选 Agents 页里所有已启用的 Agents，点确定即完成安装。关闭后每次手动挑选。</span>
           </div>
           <button class="switch" data-add-default-targets role="switch" aria-checked="true" title="切换默认安装到已启用的 Agents">
+            <span class="switch__thumb"></span>
+          </button>
+        </div>
+      </section>
+
+      <section class="settings-group" aria-labelledby="settings-agents-title">
+        <header class="settings-group__head">
+          <div>
+            <h3 id="settings-agents-title">Agents 列表</h3>
+          </div>
+        </header>
+        <div class="settings-row">
+          <div class="settings-row__copy">
+            <strong>显示已关联的 Agent</strong>
+            <span>关闭后，与「通用skills目录」共读同一目录的 Agent 不再单列，收进 Agents 页该目录的关联列表。</span>
+          </div>
+          <button class="switch" data-show-linked role="switch" aria-checked="true" title="切换是否单列显示已关联的 Agent">
             <span class="switch__thumb"></span>
           </button>
         </div>
@@ -274,6 +291,26 @@ function renderGeneralSection({ body }: SettingsSectionContext): void {
     addTargetsSwitch.addEventListener("click", async () => {
       try {
         await setAddDefaultInstallTargets(!getAddDefaultInstallTargets());
+      } catch (error) {
+        toast(`保存失败：${error}`, "error");
+      }
+      paintSwitch();
+    });
+  }
+
+  // ---- Agents 列表：已关联 Agent 是否单列显示 ----
+  const showLinkedSwitch = body.querySelector<HTMLButtonElement>("[data-show-linked]");
+  if (showLinkedSwitch) {
+    const paintSwitch = () => {
+      const on = getShowLinkedAgents();
+      showLinkedSwitch.classList.toggle("is-on", on);
+      showLinkedSwitch.setAttribute("aria-checked", String(on));
+      showLinkedSwitch.title = on ? "已开启：已关联的 Agent 单列显示" : "已关闭：已关联的 Agent 收进「通用skills目录」的关联列表";
+    };
+    paintSwitch();
+    showLinkedSwitch.addEventListener("click", async () => {
+      try {
+        await setShowLinkedAgents(!getShowLinkedAgents());
       } catch (error) {
         toast(`保存失败：${error}`, "error");
       }

@@ -15,8 +15,8 @@ import { agentIconMarkup, paintAgentIcons } from "../agent-icons";
 import { toast } from "../toast";
 import { escapeHtml } from "./library";
 import { openSkillDetail, openLocalSkillDetail } from "./skill";
-import { openModal } from "../modal";
-import { getVaultPath } from "../prefs";
+import { openAdoptModal } from "../adopt-modal";
+import { ask } from "@tauri-apps/plugin-dialog";
 import type { DiscoveredSkillGroup, DiscoveredLink } from "../types";
 
 type DiscoverTab = "global" | "agents";
@@ -206,7 +206,7 @@ export function renderDiscover(mount: HTMLElement): void {
            title="${escapeHtml(tildePath(t.skills_dir))}">
         ${agentIconMarkup(t.id, t.name, "agent-icon--row")}
         <div class="dpick-row__main">
-          <div class="dpick-row__name"><span>${escapeHtml(t.name)}</span>${t.enabled ? "" : `<i class="dpick-row__off">未启用</i>`}</div>
+          <div class="dpick-row__name"><span>${escapeHtml(t.name)}</span>${t.enabled ? "" : `<i class="dpick-row__off">未启用</i>`}${t.linked_to ? `<span class="tgt-extra-badge" title="安装落在 ~/.agents/skills（通用skills目录）">共用</span>` : ""}</div>
           <div class="dpick-row__path">${escapeHtml(tildePath(t.skills_dir))}</div>
         </div>
         <span class="dpick-row__count">${countFor(t.id)}</span>
@@ -228,10 +228,24 @@ export function renderDiscover(mount: HTMLElement): void {
     card.className = "dgroup";
     const managed = !!g.source_id;
 
-    // 真实目录落点 = 源文件就躺在这个 Agent 目录里，不属于"链接落点"，
-    // 单独以主题色标注在名称右边；软链落点才出现在下方 chips 行。
+    // 两维状态（与 Agent 技能列表页同口径）：
+    // · 形态 = 落点是软链还是真实目录（agents 视角的 links 已按所选 Agent
+    //   过滤，天然反映该 Agent 里的形态）
+    // · 管理 = 技能库是否已收编这个真实目录
     const sourceLinks = links.filter((l) => !l.is_symlink);
     const symlinkLinks = links.filter((l) => l.is_symlink);
+
+    const formBadges = [
+      symlinkLinks.length
+        ? `<span class="skill-item__badge skill-item__badge--link" title="符号链接，本体在别处">软链</span>`
+        : "",
+      sourceLinks.length
+        ? `<span class="skill-item__badge skill-item__badge--local" title="真实目录，实体文件就在技能目录里">本地</span>`
+        : "",
+    ].join("");
+    const managedBadge = managed
+      ? `<span class="skill-item__badge skill-item__badge--managed" title="已收入技能库${g.source_name ? `：来源 ${escapeHtml(g.source_name)}` : ""}">已纳管</span>`
+      : `<span class="skill-item__badge skill-item__badge--unmanaged" title="本应用不掌管：可纳入管理，或直接删除">未纳管</span>`;
 
     const linkChips = symlinkLinks
       .map(
@@ -242,9 +256,13 @@ export function renderDiscover(mount: HTMLElement): void {
         </span>`,
       )
       .join("");
-    const srcTag = sourceLinks
-      .map((l) => `<span class="dgroup__src" title="${escapeHtml(l.link_path)}">源目录：${escapeHtml(l.target_name)}</span>`)
-      .join("");
+    // agents 视角已选定 Agent，"源目录躺在哪个 Agent 里"不言自明，只在
+    // 全局视角显示。
+    const srcTag = tab === "global"
+      ? sourceLinks
+        .map((l) => `<span class="dgroup__src" title="${escapeHtml(l.link_path)}">源目录：${escapeHtml(l.target_name)}</span>`)
+        .join("")
+      : "";
 
     card.innerHTML = `
       <div class="dgroup__head">
@@ -255,17 +273,18 @@ export function renderDiscover(mount: HTMLElement): void {
           <div class="dgroup__pathline">${srcTag}<code class="dgroup__path" title="${escapeHtml(g.real_path)}">${escapeHtml(tildePath(g.real_path))}</code></div>
         </div>
         <div class="dgroup__side">
+          ${formBadges}
+          ${managedBadge}
           ${managed
-            ? `<span class="src2-chip is-managed">已纳管 · ${escapeHtml(g.source_name ?? "")}</span>`
-            : `<span class="src2-chip is-external">未纳管</span>
-               <button class="btn btn--primary btn--sm" data-adopt title="复制到中央技能库，并接管后续安装、更新与同步管理"><span data-icon="upload" data-size="13"></span>纳入管理</button>`}
+            ? `<button class="btn btn--danger btn--ghost btn--sm" data-delete title="删除：移除所有 Agent 上的软链，真实目录移入废纸篓"><span data-icon="delete" data-size="13"></span>删除</button>`
+            : `<button class="btn btn--primary btn--sm" data-adopt title="复制到中央技能库，并接管后续安装、更新与同步管理"><span data-icon="upload" data-size="13"></span>纳入管理</button>`}
         </div>
       </div>
-      ${symlinkLinks.length ? `<div class="dgroup__links">${linkChips}</div>` : ""}
+      ${symlinkLinks.length && tab === "global" ? `<div class="dgroup__links">${linkChips}</div>` : ""}
     `;
 
     // 整卡可点进详情：已纳管走技能库详情（含 Agents 安装区），未纳管走
-    // 路径详情（没有 Agents 区）。纳入管理按钮单独拦截，不触发整卡跳转。
+    // 路径详情（没有 Agents 区）。纳入管理/删除按钮单独拦截。
     card.classList.add("is-clickable");
     card.addEventListener("click", () => {
       if (g.skill_id) openSkillDetail(g.skill_id, "#/discover");
@@ -273,88 +292,41 @@ export function renderDiscover(mount: HTMLElement): void {
     });
     card.querySelector("[data-adopt]")?.addEventListener("click", (e) => {
       e.stopPropagation();
-      openAdoptModal(g, links);
+      openAdoptModal(g.name, g.real_path, load);
+    });
+    card.querySelector("[data-delete]")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void confirmAndDelete(g);
     });
     return card;
   }
 
-  // ------------------------------------------------------------------
-  // 纳入管理弹窗：选择复制目的地
-  // ------------------------------------------------------------------
-  function openAdoptModal(g: DiscoveredSkillGroup, links: DiscoveredLink[]): void {
-    const snap = store.get();
-    const localSources = snap.sources.filter((s) => s.kind === "local");
-
-    const body = document.createElement("div");
-    body.innerHTML = `
-      <p class="field__hint" style="margin-bottom:12px">
-        将 <b style="color:var(--ink)">${escapeHtml(g.name)}</b> 复制到目的地，
-        并把它在所有落点上的软链改指向新副本（迁移过程不断链）。
-      </p>
-      <div class="col" style="gap:8px" data-dest-list></div>
-    `;
-    const destList = body.querySelector("[data-dest-list]")!;
-
-    type Dest = { id: string | null; title: string; desc: string };
-    const dests: Dest[] = [
-      { id: null, title: "中央仓库（默认）", desc: `${tildePath(getVaultPath())} —— 未注册来源时会自动注册` },
-      ...localSources.map((s) => ({
-        id: s.id,
-        title: s.name,
-        desc: tildePath(s.location),
-      })),
-    ];
-    let chosen: string | null = null; // null = 中央仓库
-    const rows: HTMLElement[] = [];
-    for (const d of dests) {
-      const row = document.createElement("div");
-      row.className = "ip-row dest-row";
-      row.innerHTML = `
-        <span class="dest-radio" data-checked="false"></span>
-        <div class="ip-row__main">
-          <div class="ip-row__name">${escapeHtml(d.title)}</div>
-          <div class="ip-row__path">${escapeHtml(d.desc)}</div>
-        </div>
-      `;
-      row.addEventListener("click", () => {
-        chosen = d.id;
-        rows.forEach((r) => r.setAttribute("data-checked", r === row ? "true" : "false"));
-      });
-      rows.push(row);
-      destList.append(row);
-    }
-    // 默认选中中央仓库
-    rows[0]?.click();
-
-    const footer = document.createElement("div");
-    footer.style.cssText = "display:flex;gap:8px;justify-content:flex-end;width:100%";
-    footer.innerHTML = `
-      <button class="btn btn--ghost" data-act="cancel">取消</button>
-      <button class="btn btn--primary" data-act="go" title="复制到所选技能库，并接管后续安装、更新与同步管理"><span data-icon="upload" data-size="13"></span>纳入管理</button>
-    `;
-    const modal = openModal({ title: `纳入管理「${g.name}」`, body, footer, width: 560 });
-    footer.querySelector("[data-act='cancel']")!.addEventListener("click", () => modal.close());
-
-    footer.querySelector("[data-act='go']")!.addEventListener("click", async (e) => {
-      const btn = e.currentTarget as HTMLButtonElement;
-      btn.disabled = true;
-      btn.textContent = "迁移中…";
-      try {
-        const r = await api.adoptLocalSkill(g.real_path, chosen);
+  /** 删除确认 + 执行。已纳管走 delete_skill_forever（卸台账 + 组内引用
+   *  清理 + 进废纸篓）；未纳管走 delete_local_skill（移除软链 + 进废纸篓）。
+   *  计数按全量分组（当前视角的 links 可能被 Agent 过滤过）。 */
+  async function confirmAndDelete(g: DiscoveredSkillGroup): Promise<void> {
+    const full = allGroups.find((x) => x.real_path === g.real_path) ?? g;
+    const linkCount = full.links.filter((l) => l.is_symlink).length;
+    if (!(await ask(
+      `彻底删除「${g.name}」？\n` +
+      `· 移除 ${linkCount} 个 Agent 上的软链\n` +
+      `· 删除目录：${tildePath(g.real_path)}（移入废纸篓）` +
+      `\n应用内不保留副本，确定继续？`,
+      { title: "删除 skill", kind: "warning", okLabel: "删除", cancelLabel: "取消" },
+    ))) return;
+    try {
+      if (g.skill_id) {
+        const removed = await api.deleteSkillForever(g.skill_id);
         await store.refresh();
-        modal.close();
-        toast(
-          `已纳入管理至 ${tildePath(r.new_path)}${r.repointed ? `，改指 ${r.repointed} 个软链` : ""}${r.moved_original ? `，迁移 ${r.moved_original} 个原目录` : ""}`,
-          "success",
-        );
-        load();
-      } catch (err) {
-        toast(`纳入管理失败：${err}`, "error");
-        btn.disabled = false;
-        btn.innerHTML = `<span data-icon="upload" data-size="13"></span>纳入管理`;
-        paintIcons(btn);
+        toast(`已删除 ${g.name}（移除 ${removed} 个软链）`, "success");
+      } else {
+        const removed = await api.deleteLocalSkill(g.real_path);
+        toast(`已删除 ${g.name}（移除 ${removed} 个软链）`, "success");
       }
-    });
+      await load();
+    } catch (err) {
+      toast(`删除失败：${err}`, "error");
+    }
   }
 
   paintActive();

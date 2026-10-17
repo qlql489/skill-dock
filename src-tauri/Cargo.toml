@@ -1,6 +1,6 @@
 [package]
 name = "skill-dock"
-version = "0.1.0"
+version = "0.1.1"
 description = "A unified skill manager for AI agent directories"
 authors = ["jacob"]
 edition = "2021"

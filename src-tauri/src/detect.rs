@@ -70,6 +70,11 @@ fn rule_for(id: &str) -> Option<Rule> {
         "augment" => Rule { cli: None, fallback_dir: Some(".augment") },
         "junie" => Rule { cli: None, fallback_dir: Some(".junie") },
         "deepagents" => Rule { cli: None, fallback_dir: Some(".deepagents") },
+        // Xiaomi MiMo Code：npm CLI 叫 mimo，兼容发现根是 ~/.agents/skills
+        // （安装位已默认关联 agents-shared），自己的目录只用于观察。
+        "mimo" => Rule { cli: Some("mimo"), fallback_dir: Some(".config/mimocode") },
+        // 通用skills目录节点：不是 Agent，目录在即视为已装。
+        "agents-shared" => Rule { cli: None, fallback_dir: Some(".agents") },
         _ => return None, // user-defined custom target — unknown, not detected
     };
     Some(rule)
@@ -201,6 +206,16 @@ mod tests {
         let home = unique_test_dir();
         fs::create_dir_all(home.join(".zcode")).unwrap();
         assert!(is_agent_installed("zcode", &home));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn mimo_and_shared_node_rules_are_registered() {
+        let home = unique_test_dir();
+        fs::create_dir_all(home.join(".config/mimocode")).unwrap();
+        assert!(is_agent_installed("mimo", &home), "MiMo 目录兜底应命中 .config/mimocode");
+        fs::create_dir_all(home.join(".agents")).unwrap();
+        assert!(is_agent_installed("agents-shared", &home), "共享目录节点应按 .agents 目录判定");
         fs::remove_dir_all(home).unwrap();
     }
 

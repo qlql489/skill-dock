@@ -1139,6 +1139,9 @@ mod tests {
             tag: None,
             detected: true,
             user_touched: false,
+            is_shared_dir: false,
+            linked_to: None,
+            link_touched: false,
         };
         let targets = vec![
             mk("claude-code", "Claude Code", "~/.claude/skills/"),

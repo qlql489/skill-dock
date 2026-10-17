@@ -11,9 +11,9 @@ import { renderSourceSkills } from "./views/source-skills";
 import { renderPending } from "./views/pending";
 import { renderSettings, type SettingsSectionId } from "./views/settings";
 import { renderSkillPage, renderLocalSkillPage } from "./views/skill";
-import type { SkillLocationKind } from "./types";
+import type { SkillForm, ManagedFilter } from "./types";
 import { initAppearance } from "./appearance";
-import { loadAddDefaultInstallTargets, loadVaultPath } from "./prefs";
+import { loadAddDefaultInstallTargets, loadShowLinkedAgents, loadVaultPath } from "./prefs";
 import { getAppVersion, initAutoUpdateCheck } from "./updater";
 import { paintIcons } from "./icon";
 import { toast } from "./toast";
@@ -31,7 +31,7 @@ type Route =
   | "projects"
   | { name: "project"; projectId: string }
   | { name: "settings"; section: SettingsSectionId }
-  | { name: "agent-skills"; targetId: string; kind?: SkillLocationKind }
+  | { name: "agent-skills"; targetId: string; form?: SkillForm; managed?: ManagedFilter }
   | { name: "source-skills"; sourceId: string }
   | { name: "skill"; skillId: string }
   | { name: "local-skill"; path: string };
@@ -71,7 +71,7 @@ function setRoute(r: Route) {
   } else if (r.name === "settings") {
     renderSettings(m, r.section);
   } else if (r.name === "agent-skills") {
-    renderAgentSkills(m, r.targetId, r.kind ?? null);
+    renderAgentSkills(m, r.targetId, r.form ?? "", r.managed ?? "");
   } else if (r.name === "source-skills") {
     renderSourceSkills(m, r.sourceId);
   } else if (r.name === "skill") {
@@ -90,7 +90,7 @@ function setRoute(r: Route) {
     typeof r === "string"
       ? `#/${r}`
       : r.name === "agent-skills"
-        ? `#/agent-skills/${encodeURIComponent(r.targetId)}${r.kind ? `?kind=${r.kind}` : ""}`
+        ? `#/agent-skills/${encodeURIComponent(r.targetId)}${r.form || r.managed ? `?${new URLSearchParams({ ...(r.form ? { form: r.form } : {}), ...(r.managed ? { managed: r.managed } : {}) })}` : ""}`
         : r.name === "source-skills"
           ? `#/source-skills/${encodeURIComponent(r.sourceId)}`
           : r.name === "skill"
@@ -108,14 +108,17 @@ function readRoute(): Route {
   const segments = h.split("/");
   const name = segments[0];
   if (name === "agent-skills" && segments[1]) {
-    // 可带 ?kind= 筛选（从 Agents 页的统计 chip 点进来）。target id 是
-    // slugify 产物，不会含 "?"，直接在段内切分即可。
+    // 可带 ?form=&managed= 两维筛选（从 Agents 页的统计 chip 点进来）。
+    // target id 是 slugify 产物，不会含 "?"，直接在段内切分即可。
     const [rawId, query = ""] = decodeURIComponent(segments[1]).split("?");
-    const kind = new URLSearchParams(query).get("kind");
+    const params = new URLSearchParams(query);
+    const form = params.get("form");
+    const managed = params.get("managed");
     return {
       name: "agent-skills",
       targetId: rawId,
-      kind: kind === "local" || kind === "managed" || kind === "external_symlink" ? kind : undefined,
+      form: form === "symlink" || form === "local" ? form : undefined,
+      managed: managed === "yes" || managed === "no" ? managed : undefined,
     };
   }
   if (name === "source-skills" && segments[1]) {
@@ -172,6 +175,8 @@ async function boot() {
   await initAppearance();
   // 预载「添加来源默认勾选 Agents」开关（异步即可，设置页/添加弹窗读缓存）。
   void loadAddDefaultInstallTargets();
+  // 预载「显示已关联的 Agent」开关（Agents 页/设置页读缓存）。
+  void loadShowLinkedAgents();
   // 预载「中央仓库路径」（发现页收编弹窗/设置页读缓存）。
   void loadVaultPath();
 

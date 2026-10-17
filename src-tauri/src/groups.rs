@@ -152,12 +152,15 @@ pub fn apply_group(
         let mut out = ApplyOutcome { installed: 0, removed: 0, skipped: 0, failures: Vec::new() };
 
         for tid in &req.target_ids {
-            let tname = guard.targets.iter().find(|t| t.id == *tid).map(|t| t.name.clone()).unwrap_or_else(|| tid.clone());
+            // 关联解析：矩阵按真实安装位（共享节点）计算，跳过/卸载判定
+            // 才能对上台账；install/uninstall 内部会做同样的解析。
+            let effective_tid = symlinks::resolve_link_id(&guard, tid);
+            let tname = guard.targets.iter().find(|t| t.id == effective_tid).map(|t| t.name.clone()).unwrap_or_else(|| tid.clone());
             for skill in &member_skills {
                 if req.activate {
                     // Already linked (healthy record)? Skip silently.
                     if guard.installations.iter().any(|i| {
-                        i.skill_id == skill.id && i.target_id == *tid && i.status != "conflict"
+                        i.skill_id == skill.id && i.target_id == effective_tid && i.status != "conflict"
                     }) {
                         out.skipped += 1;
                         continue;
@@ -173,11 +176,11 @@ pub fn apply_group(
                         }),
                     }
                 } else {
-                    let has = guard.installations.iter().any(|i| i.skill_id == skill.id && i.target_id == *tid);
+                    let has = guard.installations.iter().any(|i| i.skill_id == skill.id && i.target_id == effective_tid);
                     if !has {
                         continue;
                     }
-                    match symlinks::uninstall(&mut guard, &skill.id, tid) {
+                    match symlinks::uninstall(&mut guard, &skill.id, &effective_tid) {
                         Ok(_) => out.removed += 1,
                         Err(e) => out.failures.push(CellFailure {
                             skill_id: skill.id.clone(),
@@ -279,6 +282,7 @@ pub struct PreviewRequest {
 }
 
 /// 对 (skills × targets) 的每一格做无损分类，供选择器在提交前展示。
+/// 目标 id 按关联解析成真实安装位（共享节点），避免矩阵里出现幽灵格子。
 #[tauri::command]
 pub fn preview_cells(req: PreviewRequest, state: State<'_, Arc<AppState>>) -> Result<Vec<PreviewCell>, String> {
     let guard = state.inner.read();
@@ -286,7 +290,8 @@ pub fn preview_cells(req: PreviewRequest, state: State<'_, Arc<AppState>>) -> Re
     for sid in &req.skill_ids {
         let Some(skill) = guard.skills.get(sid) else { continue };
         for tid in &req.target_ids {
-            let Some(target) = guard.targets.iter().find(|t| t.id == *tid) else { continue };
+            let effective_tid = symlinks::resolve_link_id(&guard, tid);
+            let Some(target) = guard.targets.iter().find(|t| t.id == effective_tid) else { continue };
             let (st, detail) = classify_cell(&guard, skill, target);
             cells.push(PreviewCell {
                 skill_id: skill.id.clone(),
@@ -516,7 +521,8 @@ pub fn pending_items(state: State<'_, Arc<AppState>>) -> Result<PendingReport, S
     }
 
     for t in &enabled_targets {
-        if !t.detected {
+        // 共享目录节点不是 Agent：目录不在时也不进「未检测到」待办。
+        if !t.detected && !t.is_shared_dir {
             report.undetected_targets.push(t.name.clone());
         }
     }
@@ -663,12 +669,68 @@ pub fn set_add_default_install_targets(
     Ok(())
 }
 
+#[tauri::command]
+pub fn get_show_linked_agents(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    Ok(state.snapshot().ui.show_linked_agents)
+}
+
+#[tauri::command]
+pub fn set_show_linked_agents(enabled: bool, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    {
+        let mut guard = state.inner.write();
+        guard.ui.show_linked_agents = enabled;
+    }
+    state.save().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 关联/解除关联：把目标挂到共享目录节点（node_id=None 解除）。一旦用户
+/// 手动改过关联（含解除），link_touched 置位，默认关联迁移不再覆盖。
+/// 返回更新后的目标（前端就地刷新行）。
+#[tauri::command]
+pub fn set_target_link(
+    id: String,
+    node_id: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::state::AgentTarget, String> {
+    let target = {
+        let mut guard = state.inner.write();
+        if let Some(nid) = &node_id {
+            let node = guard
+                .targets
+                .iter()
+                .find(|t| &t.id == nid)
+                .ok_or_else(|| format!("共享目录节点不存在：{nid}"))?;
+            if !node.is_shared_dir {
+                return Err(format!("「{}」不是共享目录节点", node.name));
+            }
+            if *nid == id {
+                return Err("不能把节点关联到自己".into());
+            }
+            if guard.targets.iter().any(|t| t.id == id && t.is_shared_dir) {
+                return Err("共享目录节点不能关联到另一个节点".into());
+            }
+        }
+        let t = guard
+            .targets
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or_else(|| format!("target not found: {id}"))?;
+        t.linked_to = node_id;
+        t.link_touched = true;
+        t.clone()
+    };
+    state.save().map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
 // ---------------------------------------------------------------------------
 // 目标排序
 // ---------------------------------------------------------------------------
 
 /// 按传入的 id 顺序重排 targets（其它页面里 agent 的展示顺序随之统一）。
 /// 未列出的 id 保持在尾部原相对顺序；不存在的 id 忽略。
+/// 共享目录节点的展示位固定第一：重排后稳定提升到最前，用户拖不动它。
 #[tauri::command]
 pub fn reorder_targets(ordered_ids: Vec<String>, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     {
@@ -682,6 +744,8 @@ pub fn reorder_targets(ordered_ids: Vec<String>, state: State<'_, Arc<AppState>>
         }
         // 未在列表中的按原相对顺序补到后面。
         next.extend(remaining);
+        // 节点固定第一（稳定排序，其余相对顺序不变）。
+        next.sort_by_key(|t| !t.is_shared_dir);
         guard.targets = next;
     }
     state.save().map_err(|e| e.to_string())?;

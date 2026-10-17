@@ -18,6 +18,7 @@ import { toast } from "../toast";
 import { openSkillDetail } from "./skill";
 import { agentIconMarkup } from "../agent-icons";
 import { renderComboStrip } from "./combos";
+import { installationTargets } from "../targets-links";
 import { openModal } from "../modal";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { marked } from "marked";
@@ -166,6 +167,8 @@ export function renderLibrary(mount: HTMLElement): void {
   let customOrder = loadCustomOrder();
   // 按来源区块的展开状态（页面实例内保留，store 重绘不收起）。
   const expandedSources = new Set<string>();
+  // 各来源区块的组内搜索词（sourceId → 词，页面实例内保留，store 重绘不丢）。
+  const sourceSearchTerms = new Map<string, string>();
 
   const tabBar = document.createElement("div");
   tabBar.className = "lib-display-tabs";
@@ -449,7 +452,8 @@ export function renderLibrary(mount: HTMLElement): void {
     const snap = store.get();
     let pool = snap.skills.slice();
     const sources = snap.sources;
-    const targets = snap.targets;
+    // 安装位口径：节点启用时关联子项不再单列，安装统一落共享节点。
+    const targets = installationTargets(snap);
     const installs = snap.installations.filter(isHealthy);
     const { query, sourceFilter, installedFilter, sort, dir, displayMode } = readFilters();
 
@@ -501,6 +505,14 @@ export function renderLibrary(mount: HTMLElement): void {
         });
       }
     }
+
+    // 整块重绘会把组内搜索框一起重建；若焦点正落在某个组内搜索框上
+    // （比如后台刷新打断输入），重绘后还原焦点和光标位置。必须在清空
+    // listMount 前读 activeElement——元素被移除后焦点就回落到 body 了。
+    const ae = document.activeElement;
+    const focusSearchSrc = ae instanceof HTMLInputElement && ae.matches("[data-group-search]")
+      ? ae.closest<HTMLElement>("[data-src-id]")?.dataset.srcId ?? null
+      : null;
 
     listMount.innerHTML = "";
 
@@ -623,6 +635,16 @@ export function renderLibrary(mount: HTMLElement): void {
 
     syncKindPills();
     paintIcons(listMount);
+
+    if (focusSearchSrc) {
+      const inp = listMount.querySelector<HTMLInputElement>(
+        `[data-src-id="${CSS.escape(focusSearchSrc)}"] [data-group-search]`);
+      if (inp) {
+        inp.focus();
+        const end = inp.value.length;
+        inp.setSelectionRange(end, end);
+      }
+    }
   }
 
   // --- Wire toolbar interactions (once) ---
@@ -732,10 +754,11 @@ export function renderLibrary(mount: HTMLElement): void {
     const card = document.createElement("div");
     const src = sourceById(skill.source_id);
 
-    // 每个启用的目标一枚可点击徽章：实心=已链接（点击卸载），描边=未装
-    // （点击安装）。设置里停用的 agent 不在这里出现；替换冲突/真实目录
-    // 占位会在快速点击失败时以后端错误 toast 提示，完整分流走"+"选择器。
-    const chipHtml = targets.filter((t) => t.enabled).map((t) => {
+    // 每个安装位目标一枚可点击徽章：实心=已链接（点击卸载），描边=未装
+    // （点击安装）。targets 已是安装位口径（关联子项折叠进共享节点）；
+    // 替换冲突/真实目录占位会在快速点击失败时以后端错误 toast 提示，
+    // 完整分流走"+"选择器。
+    const chipHtml = targets.map((t) => {
       const on = installs.some((i) => i.skill_id === skill.id && i.target_id === t.id && isHealthy(i));
       const cls = ["a-chip", on ? "is-on" : "is-off"].join(" ").trim();
       const tip = on ? `${t.name} · 已链接，点击卸载` : `${t.name} · 未安装，点击安装`;
@@ -844,7 +867,7 @@ export function renderLibrary(mount: HTMLElement): void {
    *  停用=从已装目标全部卸载并记住它们。开状态取"至少装在一个启用的
    *  目标上"；细粒度控制走各 agent 徽章。 */
   function skillToggleHtml(skill: any, targets: any[], installs: any[]): string {
-    const enabled = targets.filter((t) => t.enabled);
+    const enabled = targets; // 已是安装位口径（启用 + 折叠关联子项）
     const onCount = enabled.filter((t) =>
       installs.some((i) => i.skill_id === skill.id && i.target_id === t.id && isHealthy(i)),
     ).length;
@@ -865,7 +888,7 @@ export function renderLibrary(mount: HTMLElement): void {
   /** 总开关的执行体：逐目标并发度为 1 地安装/卸载，失败收集后汇总 toast。 */
   async function toggleSkillAll(btn: HTMLButtonElement, skill: any, card: HTMLElement) {
     const snap = store.get();
-    const enabled = snap.targets.filter((t: any) => t.enabled);
+    const enabled = installationTargets(snap);
     if (enabled.length === 0) {
       toast("没有启用的目标：先到「设置」里启用至少一个 agent", "error");
       return;
@@ -970,6 +993,7 @@ export function renderLibrary(mount: HTMLElement): void {
   ): HTMLElement {
     const section = document.createElement("div");
     section.className = "group-section";
+    section.dataset.srcId = src.id;
     section.style.cssText = "border:1px solid var(--border);border-radius:12px;margin-bottom:var(--s-4);overflow:hidden;background:var(--bg)";
 
     const isGithub = src.kind === "github";
@@ -1019,13 +1043,63 @@ export function renderLibrary(mount: HTMLElement): void {
           ? `<button class="btn btn--ghost btn--icon" data-saction="retry" title="重试克隆"><span data-icon="refresh" data-size="14"></span></button>`
           : `<button class="btn btn--ghost btn--icon" data-saction="rescan" title="重新扫描"${cloning ? " disabled" : ""}><span data-icon="refresh" data-size="14"></span></button>`}
         <button class="btn btn--ghost btn--icon" data-saction="reveal" title="在访达中显示"${cloning ? " disabled" : ""}><span data-icon="external" data-size="14"></span></button>
-        <button class="btn btn--danger btn--icon" data-saction="remove" title="删除来源"><span data-icon="delete" data-size="14"></span></button>
+        <button class="btn btn--danger btn--icon" data-saction="remove" title="删除来源（不会删除已装的软链，Agent 里继续生效）"><span data-icon="delete" data-size="14"></span></button>
       </div>
     `;
 
     const body = document.createElement("div");
     body.className = "group-section__body";
     body.style.cssText = `display:${open ? "block" : "none"};padding:12px 16px;border-top:1px solid var(--border)`;
+
+    // 组内搜索行：组里有技能时出现在展开区最顶部（整组操作行上方，即用户
+    // 划线位置）。搜索词记在 sourceSearchTerms，store 重绘不丢词、不丢焦点。
+    let skillsHost: HTMLElement | null = null;
+    let drawGroupSkills = () => {};
+    if (groupSkills.length > 0) {
+      const searchRow = document.createElement("div");
+      searchRow.className = "group-section__search";
+      searchRow.innerHTML = `
+        <div class="search group-section__searchbox">
+          <span class="search__icon" data-icon="search" data-size="14"></span>
+          <input class="input" data-group-search placeholder="搜索组内技能…" />
+        </div>
+        <span class="group-section__searchcount" data-match-count hidden></span>
+      `;
+      const input = searchRow.querySelector<HTMLInputElement>("[data-group-search]")!;
+      const countEl = searchRow.querySelector<HTMLElement>("[data-match-count]")!;
+      input.value = sourceSearchTerms.get(src.id) ?? "";
+      body.append(searchRow);
+      skillsHost = document.createElement("div");
+      drawGroupSkills = () => {
+        // 只重绘技能区（不动搜索框），输入时不丢焦点。
+        const raw = (sourceSearchTerms.get(src.id) ?? "").trim();
+        const term = raw.toLowerCase();
+        const visible = term
+          ? groupSkills.filter((s) =>
+              `${s.name} ${s.description ?? ""} ${s.relative_path ?? ""}`.toLowerCase().includes(term))
+          : groupSkills;
+        countEl.textContent = `${visible.length} / ${groupSkills.length}`;
+        countEl.hidden = !term;
+        skillsHost!.innerHTML = "";
+        if (visible.length === 0) {
+          const hint = document.createElement("div");
+          hint.className = "group-section__nomatch";
+          hint.textContent = `没有匹配「${raw}」的技能`;
+          skillsHost!.append(hint);
+          return;
+        }
+        const grid = document.createElement("div");
+        grid.className = viewMode === "grid" ? "lib-grid lib-grid--cols" : "lib-grid";
+        for (const skill of visible) {
+          grid.append(renderSkillCard(skill, targets, installs));
+        }
+        skillsHost!.append(grid);
+      };
+      input.addEventListener("input", () => {
+        sourceSearchTerms.set(src.id, input.value);
+        drawGroupSkills();
+      });
+    }
 
     // 展开区顶部：整组操作行（原按来源 tab 的组管理功能）。
     const instCount = groupSkills.filter((s) => installs.some((i) => i.skill_id === s.id)).length;
@@ -1037,7 +1111,7 @@ export function renderLibrary(mount: HTMLElement): void {
       <span style="flex:1"></span>
       <button class="btn btn--sm btn--ghost" data-saction="install-all" title="安装整组到目标"><span data-icon="plus" data-size="14"></span>安装整组</button>
       <button class="btn btn--sm btn--ghost" data-saction="update-group" title="拉取并刷新整组"><span data-icon="refresh" data-size="14"></span>更新整组</button>
-      <button class="btn btn--sm btn--danger" data-saction="delete-all" title="卸载并隐藏整组"><span data-icon="delete" data-size="14"></span>删除整组</button>
+      <button class="btn btn--sm btn--danger" data-saction="uninstall-all" title="移除本组在所有 Agent 上已登记的软链；保留源文件和技能库条目，关闭该来源的自动安装"><span data-icon="unlink" data-size="14"></span>卸载整组</button>
     `;
     body.append(actionsRow);
 
@@ -1051,12 +1125,8 @@ export function renderLibrary(mount: HTMLElement): void {
           : "这个来源目前没有技能（可能已被全部删除，或目录里没有 SKILL.md）。";
       body.append(hint);
     } else {
-      const innerGrid = document.createElement("div");
-      innerGrid.className = viewMode === "grid" ? "lib-grid lib-grid--cols" : "lib-grid";
-      for (const skill of groupSkills) {
-        innerGrid.append(renderSkillCard(skill, targets, installs));
-      }
-      body.append(innerGrid);
+      body.append(skillsHost!);
+      drawGroupSkills();
     }
 
     section.append(header, body);
@@ -1091,7 +1161,11 @@ export function renderLibrary(mount: HTMLElement): void {
           } else if (action === "reveal") {
             api.revealInFinder(src.clone_path ?? src.location);
           } else if (action === "remove") {
-            if (!(await ask(`删除来源「${src.name}」？已安装的软链会断开，但源文件夹本身保持不变。`, {
+            const linkCount = installs.filter((i) => i.skill_id.startsWith(`${src.id}:`)).length;
+            const warning = src.kind === "local"
+              ? `删除来源「${src.name}」？\n会从技能库移除来源和技能记录，但不删除源文件夹，也不卸载 ${linkCount} 条已登记的软链。这些软链可能继续生效，且不再受本应用管理。`
+              : `删除来源「${src.name}」？\n会删除本地克隆目录，但不卸载 ${linkCount} 条已登记的软链；它们可能变成断链。远端 Git 仓库不会删除。`;
+            if (!(await ask(warning, {
               title: "删除来源",
               kind: "warning",
               okLabel: "删除",
@@ -1124,22 +1198,24 @@ export function renderLibrary(mount: HTMLElement): void {
           toast(`更新失败：${err}`, "error");
         }
       });
-    actionsRow.querySelector<HTMLButtonElement>("[data-saction='delete-all']")!
+    actionsRow.querySelector<HTMLButtonElement>("[data-saction='uninstall-all']")!
       .addEventListener("click", async (e) => {
         e.stopPropagation();
-        if (!(await ask(`删除整组「${src.name}」？\n会卸载组内全部 ${groupSkills.length} 个 skill 并从库里隐藏（源文件保留）。`, {
-          title: "删除整组",
+        if (!(await ask(`卸载整组「${src.name}」？\n会移除该来源在所有 Agent 上的软链，保留来源文件和技能库条目；如已开启自动同步，也会关闭，避免重新安装。`, {
+          title: "卸载整组",
           kind: "warning",
-          okLabel: "删除",
+          okLabel: "卸载",
           cancelLabel: "取消",
         }))) return;
         try {
-          const n = await api.deleteSourceGroup(src.id);
+          const result = await api.uninstallSourceGroupAll(src.id);
           await store.refresh();
-          toast(`已删除整组，移除 ${n} 个安装`, "success");
+          toast(result.failed.length
+            ? `已卸载 ${result.removed} 个安装，另有 ${result.failed.length} 个卸载失败，请检查软链`
+            : `已卸载整组，移除 ${result.removed} 个安装`, result.failed.length ? "error" : "success");
           repaint();
         } catch (err) {
-          toast(`删除失败：${err}`, "error");
+          toast(`卸载失败：${err}`, "error");
         }
       });
 

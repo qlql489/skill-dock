@@ -516,6 +516,98 @@ pub fn set_vault_path(path: String, state: State<'_, Arc<AppState>>) -> Result<(
 }
 
 // ---------------------------------------------------------------------------
+// 未纳管 skill 的删除
+// ---------------------------------------------------------------------------
+
+/// 删除一个本机 skill：先移除所有指向它的软链（只删链接本身），再把真实
+/// 目录移入废纸篓。返回移除的软链数。调用前必须有用户确认（前端负责）。
+///
+/// 安全护栏：必须是含 SKILL.md 的真实目录（非软链）；不得是中央仓库本身、
+/// 任何来源的根目录、任何 Agent 的技能根目录。已纳管 skill 应走
+/// `delete_skill_forever`（先卸台账、组内引用清理等），由前端分流。
+#[tauri::command]
+pub fn delete_local_skill(
+    real_path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    let canon = std::fs::canonicalize(&real_path)
+        .map_err(|e| format!("路径不存在：{real_path}（{e}）"))?;
+    let meta = std::fs::symlink_metadata(&canon)
+        .map_err(|e| format!("读取失败：{}（{e}）", canon.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("只能删除真实目录类型的 skill".into());
+    }
+    if !canon.join("SKILL.md").is_file() {
+        return Err("目标目录没有 SKILL.md，不是 skill".into());
+    }
+
+    let snap = state.snapshot();
+    // 中央仓库本身不可整体删除。
+    if let Some(vault) = effective_vault_dir(&snap.ui.vault_path) {
+        let vc = std::fs::canonicalize(&vault).unwrap_or(vault);
+        if vc == canon {
+            return Err("这个目录是中央仓库本身，不能整体删除".into());
+        }
+    }
+    // 来源根目录不可删（那要走技能库的来源管理）。
+    for s in &snap.sources {
+        let root = PathBuf::from(&s.location);
+        let rc = std::fs::canonicalize(&root).unwrap_or(root);
+        if rc == canon {
+            return Err(format!("这个目录是来源「{}」的根目录，请到技能库管理", s.name));
+        }
+    }
+    // Agent 技能根目录本身不可删。
+    for t in &snap.targets {
+        for dir in crate::targets::all_dirs(t) {
+            let dc = std::fs::canonicalize(&dir).unwrap_or(dir);
+            if dc == canon {
+                return Err(format!("这是「{}」的技能根目录，不能整体删除", t.name));
+            }
+        }
+    }
+
+    // ① 移除所有指向它的软链（只删链接本身，目标内容不动）。
+    let mut removed = 0usize;
+    for t in &snap.targets {
+        for dir in crate::targets::all_dirs(t) {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+                if !m.file_type().is_symlink() {
+                    continue;
+                }
+                let Ok(dest) = std::fs::read_link(&p) else { continue };
+                let resolved = if dest.is_absolute() {
+                    dest
+                } else {
+                    match p.parent() {
+                        Some(parent) => parent.join(dest),
+                        None => continue,
+                    }
+                };
+                let rc = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                if rc == canon && std::fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+
+    // ② 真实目录进废纸篓（可恢复）。
+    crate::groups::trash_dir(&canon)?;
+    log::info!(
+        "discover: deleted local skill {} (removed {removed} link(s))",
+        canon.display()
+    );
+    Ok(removed)
+}
+
+// ---------------------------------------------------------------------------
 // 未纳管 skill 的详情元数据
 // ---------------------------------------------------------------------------
 

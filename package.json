@@ -1,13 +1,14 @@
 {
   "name": "skill-dock",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "scripts": {
     "dev": "concurrently -k -n vite,tauri -c blue,magenta \"npm:dev:frontend\" \"npm:dev:tauri\"",
     "dev:frontend": "vite",
     "dev:tauri": "node ./scripts/sync-version.mjs && tauri dev",
     "build": "tsc --noEmit && vite build",
+    "test:updater": "node --test scripts/test-updater.mjs",
     "preview": "vite preview",
     "sync:version": "node ./scripts/sync-version.mjs",
     "tauri": "node ./scripts/sync-version.mjs && tauri",

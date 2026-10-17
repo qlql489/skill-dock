@@ -6,7 +6,7 @@
 
 ### 一个应用，统一管理所有 AI Agent 的 Skills
 
-[![Release](https://img.shields.io/badge/release-v0.1.0-3b82f6?style=flat-square)](#)
+[![Version](https://img.shields.io/badge/version-v0.1.1-3b82f6?style=flat-square)](#)
 [![Platform](https://img.shields.io/badge/platform-macOS%2011%2B%20%7C%20Windows%2010%2B-blue?style=flat-square)](#)
 [![Tauri](https://img.shields.io/badge/Tauri-2.0-FFC131?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app)
 [![Built with](https://img.shields.io/badge/built%20with-Rust%20%2B%20TypeScript-C12127?style=flat-square)](#)

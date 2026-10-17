@@ -65,6 +65,9 @@ pub fn add(state: &mut crate::state::PersistedState, name: String, skills_dir: S
         tag,
         detected: true,      // a user-added target is, by definition, something they want on
         user_touched: true,  // …and they explicitly added it, so don't auto-toggle it
+        is_shared_dir: false,
+        linked_to: None,
+        link_touched: false,
     };
     state.targets.push(target.clone());
     Ok(target)
@@ -621,6 +624,9 @@ mod tests {
             tag: None,
             detected: true,
             user_touched: false,
+            is_shared_dir: false,
+            linked_to: None,
+            link_touched: false,
         });
         let out = reset_dir(&mut st, "zcode").unwrap();
         assert_eq!(out.target.skills_dir, builtin_default);

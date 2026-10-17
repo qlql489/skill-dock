@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- MiMo (Xiaomi MiMo Code) 占位标记：暗底 + 白色几何 M。
+     官方矢量 logo 未随仓库发布（assets 里只有营销位图），拿到后直接替换本文件即可。 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800">
+  <rect width="800" height="800" rx="120" fill="#09090b"/>
+  <path fill="#fff" d="
+    M180 620
+    V180
+    H300
+    L400 330
+    L500 180
+    H620
+    V620
+    H505
+    V370
+    L400 520
+    L295 370
+    V620
+    Z"/>
+</svg>
