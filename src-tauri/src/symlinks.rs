@@ -262,9 +262,9 @@ pub(crate) fn create_symlink(link_path: &Path, dest: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        // std 的 symlink() 会按目标类型建目录软链；建链需要开发者模式或
-        // 管理员权限，权限不足时以 OS 错误向上冒泡。
-        std::os::windows::fs::symlink(dest, link_path).with_context(|| {
+        // 技能链接都指向目录，统一建目录软链；Windows 建链需要开发者模式
+        // 或管理员权限，权限不足时以 OS 错误向上冒泡。
+        std::os::windows::fs::symlink_dir(dest, link_path).with_context(|| {
             format!(
                 "create symlink {} -> {}",
                 link_path.display(),
