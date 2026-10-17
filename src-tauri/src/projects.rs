@@ -618,7 +618,7 @@ fn locate_skill_instance(project: &Project, agent_dir: &str, relative_path: &str
 fn remove_symlink_entry(path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Err(_) => Ok(()), // 不存在 = 已是目标状态
-        Ok(m) if m.file_type().is_symlink() => std::fs::remove_file(path).map_err(|e| format!("remove {}: {e}", path.display())),
+        Ok(m) if m.file_type().is_symlink() => crate::symlinks::remove_link(path).map_err(|e| format!("remove {}: {e}", path.display())),
         Ok(_) => Err(format!("{} 不是软链，请手动处理（拒绝误删真实目录）", path.display())),
     }
 }
@@ -737,7 +737,7 @@ pub fn delete_project_skill(req: ProjectSkillRef, state: State<'_, Arc<AppState>
     let path = locate_skill_instance(&project, &req.agent_dir, &req.relative_path)?;
     let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() {
-        std::fs::remove_file(&path).map_err(|e| format!("移除软链失败：{e}"))?;
+        crate::symlinks::remove_link(&path).map_err(|e| format!("移除软链失败：{e}"))?;
     } else {
         // 调用前已有用户确认（前端二次确认）。
         crate::groups::trash_dir(&path)?;
@@ -974,7 +974,7 @@ pub fn update_project_skill_from_center(req: ProjectSkillRef, state: State<'_, A
     // 替换：软链只删链接；真实目录进废纸篓（可恢复），再写入新副本。
     let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() {
-        std::fs::remove_file(&path).map_err(|e| format!("移除软链失败：{e}"))?;
+        crate::symlinks::remove_link(&path).map_err(|e| format!("移除软链失败：{e}"))?;
     } else {
         crate::groups::trash_dir(&path)?;
     }

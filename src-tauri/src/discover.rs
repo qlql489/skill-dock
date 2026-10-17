@@ -423,16 +423,14 @@ pub fn adopt_local_skill(
                 }
                 // 命中：改写为指向新副本的软链。
                 if is_symlink {
-                    std::fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+                    crate::symlinks::remove_link(&p)
+                        .map_err(|e| format!("remove {}: {e}", p.display()))?;
                 } else {
                     crate::groups::trash_dir(&p)?;
                     moved_original += 1;
                 }
-                #[cfg(unix)]
-                {
-                    std::os::unix::fs::symlink(&dest, &p)
-                        .map_err(|e| format!("link {} -> {}: {e}", p.display(), dest.display()))?;
-                }
+                crate::symlinks::create_symlink(&dest, &p)
+                    .map_err(|e| format!("link {} -> {}: {e:#}", p.display(), dest.display()))?;
                 repointed += 1;
                 // 预登记安装记录：扫描完成后该 skill 的 id 是可预测的
                 // （source_id:相对路径），登记后用户再点徽章不会撞"已被占用"。
@@ -591,7 +589,7 @@ pub fn delete_local_skill(
                     }
                 };
                 let rc = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-                if rc == canon && std::fs::remove_file(&p).is_ok() {
+                if rc == canon && crate::symlinks::remove_link(&p).is_ok() {
                     removed += 1;
                 }
             }

@@ -159,7 +159,7 @@ pub fn install(
                 }
                 // Ours but stale (source moved / repointed): repair is always
                 // allowed — record ownership trumps the conflict policy.
-                std::fs::remove_file(&link_path)
+                remove_link(&link_path)
                     .with_context(|| format!("stale link at {}", link_path.display()))?;
                 create_symlink(&link_path, &desired)?;
             } else {
@@ -172,7 +172,7 @@ pub fn install(
                     ConflictPolicy::Replace => {
                         // Explicit user intent — replacing a link is fine;
                         // read_link output was never our data to begin with.
-                        std::fs::remove_file(&link_path)?;
+                        remove_link(&link_path)?;
                         create_symlink(&link_path, &desired)?;
                     }
                 }
@@ -227,14 +227,51 @@ fn record_installation(
     }
 }
 
-fn create_symlink(link_path: &Path, dest: &Path) -> Result<()> {
-    std::os::unix::fs::symlink(dest, link_path).with_context(|| {
-        format!(
-            "create symlink {} -> {}",
-            link_path.display(),
-            dest.display()
-        )
-    })
+/// Windows 上技能链接是 directory reparse point：remove_file（DeleteFileW）
+/// 删不掉，必须走 remove_dir（RemoveDirectoryW，只摘 reparse point 本身、
+/// 不会递归进目标）。unix 上 remove_file 通吃。仅在确认是软链时才走
+/// remove_dir 分支，防止把真实目录误当链接删掉。
+pub(crate) fn remove_link(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(path)
+    }
+    #[cfg(windows)]
+    {
+        let is_link = std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_link {
+            std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path))
+        } else {
+            std::fs::remove_file(path)
+        }
+    }
+}
+
+pub(crate) fn create_symlink(link_path: &Path, dest: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dest, link_path).with_context(|| {
+            format!(
+                "create symlink {} -> {}",
+                link_path.display(),
+                dest.display()
+            )
+        })
+    }
+    #[cfg(windows)]
+    {
+        // std 的 symlink() 会按目标类型建目录软链；建链需要开发者模式或
+        // 管理员权限，权限不足时以 OS 错误向上冒泡。
+        std::os::windows::fs::symlink(dest, link_path).with_context(|| {
+            format!(
+                "create symlink {} -> {}",
+                link_path.display(),
+                dest.display()
+            )
+        })
+    }
 }
 
 pub fn uninstall(state: &mut PersistedState, skill_id: &str, target_id: &str) -> Result<()> {
@@ -261,7 +298,7 @@ pub fn uninstall(state: &mut PersistedState, skill_id: &str, target_id: &str) ->
     if inst.link_path.symlink_metadata().is_ok() {
         let meta = std::fs::symlink_metadata(&inst.link_path)?;
         if meta.file_type().is_symlink() {
-            std::fs::remove_file(&inst.link_path)?;
+            remove_link(&inst.link_path)?;
         } else {
             anyhow::bail!("refusing to remove non-symlink: {}", inst.link_path.display());
         }
@@ -344,7 +381,7 @@ pub fn migrate_target_links(
             }
             if did_move {
                 if let Occupant::Symlink(_) = classify(&old_path) {
-                    std::fs::remove_file(&old_path)
+                    remove_link(&old_path)
                         .with_context(|| format!("remove old link {}", old_path.display()))?;
                 }
             }
