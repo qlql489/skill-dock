@@ -249,7 +249,7 @@ a:hover { text-decoration: underline; }
   color: var(--bg);
   background: var(--accent);
   border: none;
-  border-radius: var(--r-1);
+  border-radius: var(--r-3);
   cursor: pointer;
   transition: background var(--t-fast), transform var(--t-fast);
 }
