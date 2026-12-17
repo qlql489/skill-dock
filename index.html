@@ -27,6 +27,12 @@
           <span>添加skills</span>
         </button>
 
+        <button class="rail__cmd-btn" id="rail-cmd-btn" type="button" title="快速搜索与跳转 (⌘K)">
+          <span class="icon" data-icon="search" data-size="14"></span>
+          <span class="rail__cmd-label">快速跳转</span>
+          <kbd class="rail__kbd" id="rail-cmd-kbd">⌘K</kbd>
+        </button>
+
         <button class="rail__btn" data-route="library" data-active="true">
           <span class="icon" data-icon="library" data-size="16"></span>
           <span class="rail__btn-label">中央技能库</span>
@@ -57,11 +63,13 @@
 
         <div class="rail__spacer"></div>
 
-        <button class="rail__btn rail__btn--bottom" data-route="settings">
-          <span class="icon" data-icon="settings" data-size="18"></span>
-          <span class="rail__btn-label">设置</span>
-          <span class="rail__btn-version">…</span>
-        </button>
+        <div class="rail__bottom">
+          <button class="rail__btn rail__btn--bottom" data-route="settings">
+            <span class="icon" data-icon="settings" data-size="18"></span>
+            <span class="rail__btn-label">设置</span>
+          </button>
+          <button class="rail__version" id="rail-version" type="button" title="版本号">…</button>
+        </div>
       </nav>
 
       <!-- Main content -->

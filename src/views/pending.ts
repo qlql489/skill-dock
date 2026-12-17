@@ -74,15 +74,20 @@ export function renderPending(mount: HTMLElement): void {
               <button class="btn btn--sm btn--ghost" data-fix><span data-icon="link" data-size="12"></span>重装链接</button>
             `;
             row.querySelector("[data-fix]")!.addEventListener("click", async (e) => {
-              (e.currentTarget as HTMLButtonElement).disabled = true;
+              const btn = e.currentTarget as HTMLButtonElement;
+              btn.disabled = true;
               try {
                 const res = await api.applyCells([[b.skill_id, b.target_id!]], [], []);
-                if (res.failures.length) toast(res.failures[0].error, "error");
-                else toast("已重建链接", "success");
+                if (res.failures.length) {
+                  toast(res.failures[0].error, "error");
+                } else {
+                  toast("已重建链接", "success");
+                  await store.refresh();
+                }
               } catch (err) {
                 toast(`失败：${err}`, "error");
               } finally {
-                (e.currentTarget as HTMLButtonElement).disabled = false;
+                btn.disabled = false;
               }
             });
             return row;

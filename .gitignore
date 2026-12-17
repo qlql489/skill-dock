@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-linux/
 .DS_Store
 *.log
 .idea/

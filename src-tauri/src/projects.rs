@@ -728,7 +728,7 @@ pub struct ProjectSkillRef {
 }
 
 /// 删除项目里的技能实例：软链只删链接；真实目录移入废纸篓（可恢复）。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_project_skill(req: ProjectSkillRef, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let snap = state.snapshot();
     let project = find_project(&snap, &req.project_id)?;
@@ -767,7 +767,7 @@ pub struct ProjectAdoptResult {
 /// 收编：把项目技能复制进中央仓库（重名自动 -2/-3），注册仓库来源并
 /// 触发扫描。项目内文件保持原样 —— 项目的 git 仓库不受影响（绝不把项目
 /// 内条目改写成软链，否则会被提交进 git）。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn adopt_project_skill(req: ProjectSkillRef, state: State<'_, Arc<AppState>>, app: AppHandle) -> Result<ProjectAdoptResult, String> {
     let snap = state.snapshot();
     let project = find_project(&snap, &req.project_id)?;
@@ -834,6 +834,9 @@ pub fn adopt_project_skill(req: ProjectSkillRef, state: State<'_, Arc<AppState>>
                 clone_error: None,
                 mode: SourceMode::Flat,
                 auto_sync_targets: Vec::new(),
+                auto_synced: Default::default(),
+                git_remote: None,
+                git_branch: None,
             });
             (id, true)
         }
@@ -896,7 +899,7 @@ pub struct ExportToProjectRequest {
 /// 把库内技能安装到项目：写入 `<project>/<agent_dir>/<link_name>`。
 /// 启用/禁用两侧任一已存在即整体拒绝（NoClobber —— 项目目录里可能有
 /// 用户手写内容，绝静默不覆盖）。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_skill_to_project(req: ExportToProjectRequest, state: State<'_, Arc<AppState>>) -> Result<String, String> {
     let snap = state.snapshot();
     let project = find_project(&snap, &req.project_id)?;
@@ -944,7 +947,7 @@ pub fn export_skill_to_project(req: ExportToProjectRequest, state: State<'_, Arc
 
 /// 中央较新 / 分叉时，把库内副本拉回项目（覆盖项目内旧副本）。
 /// 项目较新时拒绝 —— 那会覆盖用户刚做过的编辑，这是本功能的安全闸。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_project_skill_from_center(req: ProjectSkillRef, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let snap = state.snapshot();
     let project = find_project(&snap, &req.project_id)?;

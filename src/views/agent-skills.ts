@@ -12,7 +12,7 @@ import { paintIcons } from "../icon";
 import { toast } from "../toast";
 import { escapeHtml } from "./library";
 import { openSkillDetail } from "./skill";
-import { openAdoptModal } from "../adopt-modal";
+import { openAdoptModal, openBatchAdoptModal, type AdoptCandidate } from "../adopt-modal";
 import { ask } from "@tauri-apps/plugin-dialog";
 import type { TargetSkillEntry, SkillForm, ManagedFilter } from "../types";
 import { agentIconMarkup } from "../agent-icons";
@@ -78,6 +78,7 @@ export function renderAgentSkills(
   let filterForm: SkillForm | "" = initialForm;
   let filterManaged: ManagedFilter | "" = initialManaged;
   let searchQuery = "";
+  const selectedPaths = new Set<string>();
 
   // 从详情页返回时还原进入时的筛选状态。
   const backHash = `#/agent-skills/${encodeURIComponent(targetId)}${filterParams(initialForm, initialManaged)}`;
@@ -105,8 +106,13 @@ export function renderAgentSkills(
     try {
       const entries = await api.listTargetSkills(targetId);
       allSkills = entries.filter((s) => s.has_skill_md);
-      if (body.querySelector(".agent-detail__toolbar")) renderRows();
-      else renderPanel();
+      const stillUnmanaged = new Set(
+        allSkills.filter((s) => !isManaged(s)).map((s) => s.symlink_target ?? s.path),
+      );
+      for (const p of [...selectedPaths]) {
+        if (!stillUnmanaged.has(p)) selectedPaths.delete(p);
+      }
+      renderPanel();
     } catch (e) {
       body.innerHTML = `<div class="agent-detail__empty">加载失败：${escapeHtml(String(e))}</div>`;
     }
@@ -186,11 +192,78 @@ export function renderAgentSkills(
     });
     body.append(bar);
 
+    const batchBar = document.createElement("div");
+    batchBar.className = "agent-detail__batch";
+    body.append(batchBar);
+
     const listHost = document.createElement("div");
     listHost.className = "agent-detail__list";
     body.append(listHost);
     renderRows();
     paintIcons(bar);
+  }
+
+  function renderBatchBar(filtered: TargetSkillEntry[]) {
+    const batchBar = body.querySelector<HTMLElement>(".agent-detail__batch");
+    if (!batchBar) return;
+    // 按真实路径去重，收集当前筛选视图下全部未纳管 skill。
+    const unmanaged: AdoptCandidate[] = [];
+    const seen = new Set<string>();
+    for (const s of filtered) {
+      if (isManaged(s)) continue;
+      const realPath = s.symlink_target ?? s.path;
+      if (seen.has(realPath)) continue;
+      seen.add(realPath);
+      unmanaged.push({ name: s.name, realPath });
+    }
+    if (unmanaged.length === 0) {
+      batchBar.innerHTML = "";
+      batchBar.style.display = "none";
+      return;
+    }
+    batchBar.style.display = "";
+    const selectedVisible = unmanaged.filter((u) => selectedPaths.has(u.realPath));
+    const selCount = selectedVisible.length;
+    const allCount = unmanaged.length;
+    const allChecked = selCount === allCount;
+    const partial = selCount > 0 && selCount < allCount;
+
+    batchBar.innerHTML = `
+      <label class="discover-sel-all" title="勾选/取消当前列表全部未纳管 skill">
+        <input type="checkbox" data-act="toggle-all" ${allChecked ? "checked" : ""} />
+        <span>${selCount > 0 ? `已选 ${selCount}/${allCount}` : `全选未纳管 (${allCount})`}</span>
+      </label>
+      <div class="discover-actions">
+        ${selCount > 0
+          ? `<button class="btn btn--ghost btn--sm" data-act="clear-sel" title="取消当前勾选">清空</button>`
+          : ""}
+        ${selCount > 0 && selCount < allCount
+          ? `<button class="btn btn--primary btn--sm" data-act="adopt-selected" title="将已勾选的 ${selCount} 个 skill 纳入管理"><span data-icon="upload" data-size="13"></span>纳入已选 (${selCount})</button>
+             <button class="btn btn--ghost btn--sm" data-act="adopt-all" title="将当前列表全部 ${allCount} 个未纳管 skill 纳入管理"><span data-icon="upload" data-size="13"></span>全部纳入 (${allCount})</button>`
+          : `<button class="btn btn--primary btn--sm" data-act="adopt-all" title="将当前列表全部 ${allCount} 个未纳管 skill 纳入管理"><span data-icon="upload" data-size="13"></span>全部纳入 (${allCount})</button>`}
+      </div>
+    `;
+    const toggleAll = batchBar.querySelector<HTMLInputElement>("[data-act='toggle-all']")!;
+    toggleAll.indeterminate = partial;
+    toggleAll.addEventListener("change", () => {
+      if (toggleAll.checked) {
+        for (const u of unmanaged) selectedPaths.add(u.realPath);
+      } else {
+        for (const u of unmanaged) selectedPaths.delete(u.realPath);
+      }
+      renderRows();
+    });
+    batchBar.querySelector("[data-act='clear-sel']")?.addEventListener("click", () => {
+      for (const u of unmanaged) selectedPaths.delete(u.realPath);
+      renderRows();
+    });
+    batchBar.querySelector("[data-act='adopt-selected']")?.addEventListener("click", () => {
+      openBatchAdoptModal(selectedVisible, reload);
+    });
+    batchBar.querySelector("[data-act='adopt-all']")?.addEventListener("click", () => {
+      openBatchAdoptModal(unmanaged, reload);
+    });
+    paintIcons(batchBar);
   }
 
   function renderRows() {
@@ -199,6 +272,7 @@ export function renderAgentSkills(
     listHost.innerHTML = "";
 
     const filtered = getFilteredSkills();
+    renderBatchBar(filtered);
     if (filtered.length === 0) {
       const empty = document.createElement("div");
       empty.className = "agent-detail__empty";
@@ -216,11 +290,17 @@ export function renderAgentSkills(
       const managed = isManaged(s);
       const managedBadge = MANAGED_BADGES[managed ? "yes" : "no"];
       const realPath = s.symlink_target ?? s.path;
+      const isChecked = !managed && selectedPaths.has(realPath);
       const hint = `${form.hint}\n${managedBadge.hint}${s.symlink_target ? `\n实际目标：${s.symlink_target}` : ""}`;
 
       const item = document.createElement("div");
-      item.className = "skill-item skill-item--page";
+      item.className = `skill-item skill-item--page${isChecked ? " is-selected" : ""}`;
       item.innerHTML = `
+        ${managed
+          ? ""
+          : `<label class="skill-item__check" title="勾选以批量纳入管理">
+               <input type="checkbox" data-select ${isChecked ? "checked" : ""} aria-label="勾选 ${escapeHtml(s.name)}" />
+             </label>`}
         <span class="skill-item__icon" data-icon="file" data-size="14"></span>
         <span class="skill-item__name">${escapeHtml(s.name)}</span>
         <span class="skill-item__path" title="${escapeHtml(realPath)}">${escapeHtml(tildePath(realPath))}</span>
@@ -230,6 +310,14 @@ export function renderAgentSkills(
           ? `<button class="btn btn--danger btn--ghost btn--sm" data-del title="删除：移除所有 Agent 上的软链，真实目录移入废纸篓"><span data-icon="delete" data-size="13"></span>删除</button>`
           : `<button class="btn btn--primary btn--sm" data-adopt title="复制到中央技能库，并接管后续安装、更新与同步管理"><span data-icon="upload" data-size="13"></span>纳入管理</button>`}
       `;
+      const checkWrap = item.querySelector<HTMLElement>(".skill-item__check");
+      const checkBox = item.querySelector<HTMLInputElement>("[data-select]");
+      checkWrap?.addEventListener("click", (e) => e.stopPropagation());
+      checkBox?.addEventListener("change", () => {
+        if (checkBox.checked) selectedPaths.add(realPath);
+        else selectedPaths.delete(realPath);
+        renderRows();
+      });
       item.addEventListener("click", () => {
         // 统一跳转到 Skill 详情页；不在库中的 skill（本地散装或指向外部
         // 的软链）没有详情页，提示先纳入管理。

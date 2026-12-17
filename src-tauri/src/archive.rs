@@ -182,14 +182,12 @@ use crate::state::AppState;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
-/// 导入压缩包主流程（路径版与拖拽字节版共用）：安全解压 →
-/// 单技能落中央仓库 / 多技能注册本地来源 → 后台扫描。
-fn import_zip_file(
+/// Tauri-free 压缩包导入纯逻辑：安全解压 → 单技能落中央仓库 / 多技能注册本地来源 → 落盘。
+pub(crate) fn import_zip_core(
     display_name: String,
     zip_path: &Path,
-    state: &Arc<AppState>,
-    app: &AppHandle,
-) -> Result<Source> {
+    state: &AppState,
+) -> Result<(Source, usize)> {
     let outcome = extract_archive(zip_path)?;
 
     if outcome.skipped_symlinks > 0 {
@@ -197,7 +195,6 @@ fn import_zip_file(
     }
 
     let src = if is_single_skill(&outcome.dest_dir) {
-        // 单技能包：技能名用解压出的目录名（未折叠时那是 uuid，退回压缩包名）。
         let skill_name = if outcome.dest_dir != outcome.extract_root {
             outcome
                 .dest_dir
@@ -208,21 +205,32 @@ fn import_zip_file(
             display_name.clone()
         };
         let src = install_single_skill_into_vault(state, &outcome.dest_dir, &skill_name)?;
-        // 技能已挪走，解压根（uuid 层）没有留着的理由。
         let _ = std::fs::remove_dir_all(&outcome.extract_root);
         src
     } else {
         {
             let mut guard = state.inner.write();
             register_zip_source(&mut guard, display_name, &outcome.dest_dir)?
-        } // release write lock before save
+        }
     };
     state.save()?;
+    Ok((src, outcome.extracted_files))
+}
+
+/// 导入压缩包主流程（路径版与拖拽字节版共用）：安全解压 →
+/// 单技能落中央仓库 / 多技能注册本地来源 → 后台扫描。
+fn import_zip_file(
+    display_name: String,
+    zip_path: &Path,
+    state: &Arc<AppState>,
+    app: &AppHandle,
+) -> Result<Source> {
+    let (src, extracted_files) = import_zip_core(display_name, zip_path, state)?;
 
     log::info!(
         "zip import: registered {} ({} files) — scheduling scan",
         src.id,
-        outcome.extracted_files
+        extracted_files
     );
     let state_for_thread = state.clone();
     let app = app.clone();
@@ -234,7 +242,7 @@ fn import_zip_file(
 }
 
 /// 导入压缩包：安全解压 → 注册为本地来源 → 后台扫描。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_zip_source(
     name: String,
     zip_path: String,
@@ -395,6 +403,7 @@ mod tests {
             data_dir: tmp.clone(),
             state_path: tmp.join("state.json"),
             inner: parking_lot::RwLock::new(persisted),
+            save_lock: parking_lot::Mutex::new(()),
         };
 
         // 模拟解压产物：vault 之外一个含 SKILL.md 的技能目录。

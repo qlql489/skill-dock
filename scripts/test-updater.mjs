@@ -31,6 +31,11 @@ function loadUpdater(config, behavior = {}) {
         calls.relaunches++;
       },
     },
+    "./prefs": {
+      getProxySettingsCache: () => ({ enabled: false }),
+      getUpdaterProxyUrl: () => null,
+      loadProxySettings: async () => ({ enabled: false }),
+    },
     "./toast": { toast: (...args) => calls.toasts.push(args) },
   };
   vm.runInNewContext(compiled, {
@@ -121,4 +126,56 @@ test("bad update signature is reported without claiming installation succeeded",
   await updater.downloadAndInstallUpdate();
   assert.equal(updater.getUpdateState().status, "error");
   assert.match(updater.getUpdateState().message, /签名校验失败/);
+});
+
+test("silent check failure preserves an already-available update handle", async () => {
+  let shouldFail = false;
+  const update = {
+    version: "0.1.2",
+    async downloadAndInstall() {},
+    async close() {},
+  };
+  const { updater } = loadUpdater(configured, {
+    check: () => {
+      if (shouldFail) throw new Error("network timeout");
+      return update;
+    },
+  });
+  await updater.checkForAppUpdate({ silent: true });
+  assert.equal(updater.getUpdateState().status, "available");
+
+  shouldFail = true;
+  await updater.checkForAppUpdate({ silent: true });
+  assert.equal(updater.getUpdateState().status, "available");
+  assert.equal(updater.getUpdateState().version, "0.1.2");
+
+  await updater.downloadAndInstallUpdate();
+  assert.equal(updater.getUpdateState().status, "ready");
+});
+
+test("downloadAndInstallUpdate re-checks when handle is missing and clears stale version on non-silent error", async () => {
+  let attempt = 0;
+  const update = {
+    version: "0.1.2",
+    async downloadAndInstall() {},
+    async close() {},
+  };
+  const { updater, calls } = loadUpdater(configured, {
+    check: () => {
+      attempt++;
+      if (attempt === 1) return update;
+      if (attempt === 2) throw new Error("HTTP 404");
+      return update;
+    },
+  });
+  await updater.checkForAppUpdate({ silent: true });
+  assert.equal(updater.getUpdateState().version, "0.1.2");
+
+  await updater.checkForAppUpdate({ silent: false });
+  assert.equal(updater.getUpdateState().status, "error");
+  assert.equal(updater.getUpdateState().version, null);
+
+  await updater.downloadAndInstallUpdate();
+  assert.equal(calls.checks, 3);
+  assert.equal(updater.getUpdateState().status, "ready");
 });

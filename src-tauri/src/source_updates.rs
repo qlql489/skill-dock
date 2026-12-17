@@ -9,12 +9,15 @@
 //! 这借鉴了 xingkongliang/skills-manager 的"预览→确认→应用"三段式，
 //! 但对比输出直接复用系统 git，不再自己造 LCS。
 
-use crate::sources::{git_command, run_git_output_with_timeout};
+use crate::sources::git_command;
 use crate::state::{AppState, CloneStatus, SourceKind};
 use anyhow::{Context, Result};
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::State;
 
 const GIT_TIMEOUT_SECS: u64 = 60;
@@ -22,11 +25,64 @@ const GIT_TIMEOUT_SECS: u64 = 60;
 const MAX_FILES: usize = 500;
 /// 单文件 patch 上限，超出截断。
 const MAX_PATCH_BYTES: usize = 256 * 1024;
-/// 统计落后提交数时的加深抓取上限：超过 100 个提交就只报 "100+"，
-/// 不为精确计数无限制地拉历史。
-const DEEPEN_DEPTH: &str = "100";
 /// 预览弹窗里展示的远端新提交主题条数上限。
 const MAX_RECENT_COMMITS: usize = 10;
+
+/// 每个 GitHub 来源最多一个在跑的预览任务；关弹窗 / 重开预览时置位取消。
+/// git 被取消（或超时）杀死后由 sources::clear_git_locks 清理它来不及删的
+/// 锁文件，避免锁残留毒化后续所有 git 操作。
+static PREVIEW_CANCEL: Lazy<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 取消某来源正在跑的预览任务（关弹窗 / 重开预览时调用）。任务不在跑时是
+/// 无操作。
+pub fn cancel_preview(source_id: &str) {
+    if let Some(flag) = PREVIEW_CANCEL.lock().ok().and_then(|m| m.get(source_id).cloned()) {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
+/// 注册新任务并取消同来源旧任务，返回本任务的取消位。
+fn register_preview(source_id: &str) -> Arc<AtomicBool> {
+    let mut map = PREVIEW_CANCEL.lock().expect("preview cancel map poisoned");
+    if let Some(old) = map.get(source_id) {
+        old.store(true, Ordering::SeqCst);
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    map.insert(source_id.to_string(), flag.clone());
+    flag
+}
+
+/// 任务结束时注销自己（仅当注册表里仍是自己的 flag——被新任务覆盖则不动）。
+fn unregister_preview(source_id: &str, flag: &Arc<AtomicBool>) {
+    let mut map = PREVIEW_CANCEL.lock().expect("preview cancel map poisoned");
+    if map
+        .get(source_id)
+        .map(|cur| Arc::ptr_eq(cur, flag))
+        .unwrap_or(false)
+    {
+        map.remove(source_id);
+    }
+}
+
+/// RAII：预览任务无论正常返回还是提前 return，都从注册表注销自己的 flag。
+struct PreviewGuard {
+    id: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for PreviewGuard {
+    fn drop(&mut self) {
+        unregister_preview(&self.id, &self.flag);
+    }
+}
+
+/// Tauri 命令：用户关闭更新预览弹窗时调用，杀掉还在跑的预览 git（kill 后
+/// 清锁，见 timeout_git）。任务不在跑时是安全的无操作。
+#[tauri::command]
+pub fn cancel_source_update_preview(id: String) {
+    cancel_preview(&id);
+}
 
 #[derive(Debug, Serialize)]
 pub struct FileChange {
@@ -85,74 +141,33 @@ fn validate_github(src: &crate::state::Source) -> Result<PathBuf> {
 }
 
 /// `git fetch --depth 1 origin <branch>`，只移动远端引用不碰工作区。
-fn fetch_branch(clone: &Path, branch: &str) -> Result<()> {
+fn fetch_branch(clone: &Path, branch: &str, cancel: &AtomicBool) -> Result<()> {
     let mut cmd = git_command(clone);
     cmd.args(["fetch", "--depth", "1", "origin", branch]);
-    let _ = timeout_git(cmd)?;
+    timeout_git(cmd, cancel)?;
     Ok(())
 }
 
-fn rev_parse(clone: &Path, what: &str) -> Result<Option<String>> {
+fn rev_parse(clone: &Path, what: &str, cancel: &AtomicBool) -> Result<Option<String>> {
     let mut cmd = git_command(clone);
     cmd.args(["rev-parse", what]);
-    match run_git_output_with_timeout(cmd) {
+    match timeout_git(cmd, cancel) {
         Ok(out) => Ok(Some(out)),
         Err(_) => Ok(None),
     }
 }
 
-fn is_shallow(clone: &Path) -> bool {
-    rev_parse(clone, "--is-shallow-repository")
-        .ok()
-        .flatten()
-        .map(|v| v == "true")
-        .unwrap_or(false)
-}
-
-/// 带超时的 git 调用包装（错误带 stderr 详情）。
-fn timeout_git(mut cmd: std::process::Command) -> Result<String> {
-    // 直接借用 sources 的实现思路：child + try_wait 轮询。
-    use std::io::Read;
-    use std::time::{Duration, Instant};
-
-    let child = cmd
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("failed to spawn git")?;
-    let mut child = child;
-    let deadline = Instant::now() + Duration::from_secs(GIT_TIMEOUT_SECS);
-    loop {
-        match child.try_wait().context("polling git child")? {
-            Some(status) => {
-                let mut out = String::new();
-                let mut err_text = String::new();
-                if let Some(mut s) = child.stdout.take() {
-                    let _ = s.read_to_string(&mut out);
-                }
-                if let Some(mut s) = child.stderr.take() {
-                    let _ = s.read_to_string(&mut err_text);
-                }
-                if !status.success() {
-                    let t = err_text.trim();
-                    anyhow::bail!(if t.is_empty() {
-                        format!("git exited with status {status}")
-                    } else {
-                        format!("git exited with status {status}: {t}")
-                    });
-                }
-                return Ok(out.trim().to_string());
-            }
-            None => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    anyhow::bail!("git timed out after {GIT_TIMEOUT_SECS}s");
-                }
-                std::thread::sleep(Duration::from_millis(150));
-            }
-        }
-    }
+/// 带超时与取消的 git 调用包装（错误带 stderr 详情）。超时或取消强杀 git
+/// 后由 sources::clear_git_locks 清理它来不及删的锁文件——进程是我们杀死
+/// 的，锁必定属于死进程，此时清理是安全的。
+fn timeout_git(cmd: std::process::Command, cancel: &AtomicBool) -> Result<String> {
+    crate::sources::run_command_with_timeout(
+        cmd,
+        std::time::Duration::from_secs(GIT_TIMEOUT_SECS),
+        Some(cancel),
+        true,
+        "更新预览已取消",
+    )
 }
 
 /// 重命名行形如 `R100\told\tnew`；普通行 `A/M/D/T\tpath`。
@@ -201,7 +216,7 @@ fn normalize_status(s: &str) -> String {
     match s {
         "A" => "added",
         "D" => "deleted",
-        "T" => "modified",
+        "M" | "T" => "modified",
         _ => s,
     }
     .to_string()
@@ -228,6 +243,11 @@ fn run_preview(state: &Arc<AppState>, id: uuid::Uuid) -> Result<UpdatePreview, S
     let clone = validate_github(&src).map_err(|e| e.to_string())?;
     let branch = src.branch.clone().unwrap_or_else(|| "main".to_string());
 
+    // 注册取消位：同一来源重开预览 / 关闭弹窗都会取消上一个还在跑的任务，
+    // 防止两个 fetch 撞 .git/shallow.lock（那把锁属于活跃进程，不能删）。
+    let cancel = register_preview(&id.to_string());
+    let _guard = PreviewGuard { id: id.to_string(), flag: cancel.clone() };
+
     let mut preview = UpdatePreview {
         source_id: id.to_string(),
         name: src.name.clone(),
@@ -244,13 +264,13 @@ fn run_preview(state: &Arc<AppState>, id: uuid::Uuid) -> Result<UpdatePreview, S
         note: None,
     };
 
-    preview.current_sha = rev_parse(&clone, "HEAD").unwrap_or(None);
+    preview.current_sha = rev_parse(&clone, "HEAD", &cancel).unwrap_or(None);
 
-    if let Err(e) = fetch_branch(&clone, &branch) {
+    if let Err(e) = fetch_branch(&clone, &branch, &cancel) {
         preview.note = Some(format!("无法连接远端：{e:#}"));
         return Ok(preview);
     }
-    preview.remote_sha = rev_parse(&clone, &format!("origin/{branch}")).unwrap_or(None);
+    preview.remote_sha = rev_parse(&clone, &format!("origin/{branch}"), &cancel).unwrap_or(None);
 
     let (current, remote) = match (&preview.current_sha, &preview.remote_sha) {
         (Some(c), Some(r)) => (c.clone(), r.clone()),
@@ -266,29 +286,24 @@ fn run_preview(state: &Arc<AppState>, id: uuid::Uuid) -> Result<UpdatePreview, S
     let diff_out = {
         let mut cmd = git_command(&clone);
         cmd.args(["diff", "--name-status", "-M", &current, &remote]);
-        timeout_git(cmd).map_err(|e| e.to_string())?
+        timeout_git(cmd, &cancel).map_err(|e| e.to_string())?
     };
     let (files, truncated) = parse_name_status(&diff_out);
     preview.files = files;
     preview.truncated = truncated;
     preview.has_update = true;
 
-    // 落后多少个提交：浅克隆没有中间历史，数不出来 —— 先加深抓取
-    // （最多 DEEPEN_DEPTH 个提交，失败不阻塞预览），再 rev-list 计数。
-    if is_shallow(&clone) {
-        let mut cmd = git_command(&clone);
-        cmd.args(["fetch", "--depth", DEEPEN_DEPTH, "origin", &branch]);
-        let _ = timeout_git(cmd);
-    }
-    let cap = DEEPEN_DEPTH.parse::<u64>().unwrap_or(100);
+    // 落后多少个提交：只在本地已有完整历史（非浅克隆）时数得出来。以前
+    // 这里会先 `fetch --depth 100` 加深历史再计数——大仓库上那一次下载比
+    // 整个预览还慢，还经常顶着 60s 超时被杀留锁。现在浅克隆直接放弃精确
+    // 计数：behind 留空，弹窗少一行「落后 N 个提交」，预览快一倍以上。
     if let Some(out) = {
         let mut cmd = git_command(&clone);
         cmd.args(["rev-list", "--count", &format!("{current}..{remote}")]);
-        timeout_git(cmd).ok()
+        timeout_git(cmd, &cancel).ok()
     } {
         if let Ok(n) = out.trim().parse::<u64>() {
-            // 仍是浅克隆且计数触及加深上限 → 真实落后更多，显示为 N+。
-            preview.behind_exact = !(is_shallow(&clone) && n >= cap);
+            preview.behind_exact = true;
             preview.behind_count = Some(n);
         }
     }
@@ -302,7 +317,7 @@ fn run_preview(state: &Arc<AppState>, id: uuid::Uuid) -> Result<UpdatePreview, S
             &format!("-{}", MAX_RECENT_COMMITS),
             &format!("{current}..{remote}"),
         ]);
-        timeout_git(cmd).ok()
+        timeout_git(cmd, &cancel).ok()
     } {
         preview.recent_commits = out
             .lines()
@@ -357,23 +372,65 @@ pub async fn source_file_patch(
         let src = source_snapshot(&state_arc, id).map_err(|e| e.to_string())?;
         let clone = validate_github(&src).map_err(|e| e.to_string())?;
         let branch = src.branch.clone().unwrap_or_else(|| "main".to_string());
-        let current = rev_parse(&clone, "HEAD").map_err(|e| e.to_string())?.unwrap_or_default();
-        let remote = rev_parse(&clone, &format!("origin/{branch}"))
+        // 挂到该来源预览任务的取消位上：弹窗关闭时单文件 patch 也一并终止。
+        let cancel = PREVIEW_CANCEL
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&id.to_string()).cloned())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let current = rev_parse(&clone, "HEAD", &cancel).map_err(|e| e.to_string())?.unwrap_or_default();
+        let remote = rev_parse(&clone, &format!("origin/{branch}"), &cancel)
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
 
         let mut cmd = git_command(&clone);
         cmd.args(["diff", "-U3", "--no-color", &current, &remote, "--", &path]);
-        let out = timeout_git(cmd).map_err(|e| e.to_string())?;
+        let out = timeout_git(cmd, &cancel).map_err(|e| e.to_string())?;
 
-        if out.len() > MAX_PATCH_BYTES {
-            let mut cut = out;
-            cut.truncate(MAX_PATCH_BYTES);
-            cut.push_str("\n…（补丁过长已截断）");
-            return Ok(cut);
-        }
-        Ok(out)
+        Ok(truncate_patch(out, MAX_PATCH_BYTES))
     })
     .await
     .map_err(|e| format!("join error: {e}"))?
+}
+
+fn truncate_patch(mut out: String, max_bytes: usize) -> String {
+    if out.len() <= max_bytes {
+        return out;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.truncate(end);
+    out.push_str("\n…（补丁过长已截断）");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_status_maps_m_and_t_to_modified() {
+        assert_eq!(normalize_status("M"), "modified");
+        assert_eq!(normalize_status("T"), "modified");
+        assert_eq!(normalize_status("A"), "added");
+        assert_eq!(normalize_status("D"), "deleted");
+
+        let (files, truncated) = parse_name_status("M\tSKILL.md\nA\ta.txt\nD\tb.txt\n");
+        assert!(!truncated);
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].status, "modified");
+        assert_eq!(files[1].status, "added");
+        assert_eq!(files[2].status, "deleted");
+    }
+
+    #[test]
+    fn truncate_patch_respects_utf8_char_boundaries() {
+        let s = "中文补丁内容".repeat(20);
+        // Cut right inside a 3-byte UTF-8 sequence.
+        let cut = truncate_patch(s, 7);
+        assert!(cut.starts_with("中文"));
+        assert!(cut.ends_with("\n…（补丁过长已截断）"));
+    }
 }

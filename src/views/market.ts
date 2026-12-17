@@ -2,28 +2,86 @@
 //
 // 顶部源切换(skills.sh 默认);skills.sh 空搜索词显示榜单(总榜/趋势/热门),
 // 另两家各有默认榜单(SkillHub 按下载量、ClawHub 走官方 trending)。
-// 点「安装」把该 skill 拉取(GitHub 克隆或 zip 下载→安全解压)并复制进常驻的
-// 「Skill 市场」本地来源,之后与其他来源的 skill 一样软链安装到各 agent。
-// 「已安装」判定 = 登记表(registry)命中 且 库里还存在对应目录的 skill。
+// 点「安装」把该 skill 拉取(GitHub 克隆或 zip 下载→安全解压)并复制进设置里
+// 选中的本地仓库(默认中央仓库),之后与其他来源的 skill 一样软链安装到各 agent。
+// 「已安装」判定 = 登记表(registry)的「仓库根 + 目录」命中 且 对应来源里还有
+// 这个目录。安装前还会检查本地是否已有同名技能，命中时先弹窗确认。
 
 import { api } from "../api";
 import { store, tildePath } from "../store";
 import { paintIcons } from "../icon";
 import { toast } from "../toast";
+import { getMarketTargetSourceId, getVaultPath } from "../prefs";
+import { ask } from "@tauri-apps/plugin-dialog";
+import { openModal } from "../modal";
+import { preserveScroll } from "../dom";
 import { escapeHtml } from "./library";
-import type { MarketEntry, MarketProvider, MarketRecord } from "../types";
+import type { MarketEntry, MarketPage, MarketProvider, MarketRecord, Skill } from "../types";
 
 type Board = "all" | "trending" | "hot";
 const SEARCH_DEBOUNCE_MS = 450;
 /** 前端内存缓存 TTL：榜单/搜索都是低频变化数据，90 秒足够新鲜。 */
 const CACHE_TTL_MS = 90_000;
-/** key = provider|board|query。模块级缓存跨页面切换存活。 */
-const marketCache = new Map<string, { at: number; entries: MarketEntry[] }>();
-function cacheKey(provider: MarketProvider, board: Board, query: string) {
-  return `${provider}|${board}|${query.trim()}`;
+/** key = provider|board|query|page。模块级缓存跨页面切换存活。 */
+const marketCache = new Map<string, { at: number; data: MarketPage }>();
+function cachePrefix(provider: MarketProvider, board: Board, query: string) {
+  return `${provider}|${board}|${query.trim().toLowerCase()}|`;
 }
-/** 榜单单页最多渲染条数(仅 skillssh 需要截断:它的榜单一次给 600 条)。 */
-const BOARD_DISPLAY_LIMIT = 50;
+function cacheKey(provider: MarketProvider, board: Board, query: string, page: number) {
+  return `${cachePrefix(provider, board, query)}${page}`;
+}
+function invalidateCache(provider: MarketProvider, board: Board, query: string) {
+  const prefix = cachePrefix(provider, board, query);
+  for (const k of marketCache.keys()) {
+    if (k.startsWith(prefix)) marketCache.delete(k);
+  }
+}
+/** 市场统一每页条数。 */
+const PAGE_SIZE = 30;
+
+/** 计算页码按钮序列，超出时以省略号折叠。 */
+function buildPageWindow(current: number, totalPages: number): (number | "...")[] {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1);
+  }
+  const pages: (number | "...")[] = [1];
+  let start = Math.max(2, current - 1);
+  let end = Math.min(totalPages - 1, current + 1);
+  if (current <= 3) {
+    start = 2;
+    end = 4;
+  } else if (current >= totalPages - 2) {
+    start = totalPages - 3;
+    end = totalPages - 1;
+  }
+  if (start > 2) pages.push("...");
+  for (let p = start; p <= end; p++) pages.push(p);
+  if (end < totalPages - 1) pages.push("...");
+  pages.push(totalPages);
+  return pages;
+}
+/** 「默认安装位置可配置」提示只在第一次安装时出现一次。 */
+const LOCATION_HINT_KEY = "skill-dock:market-location-hint-shown";
+let locationHintShownThisSession = false;
+/** 后端 git/curl 的下载超时是 120s（稀疏克隆失败后还可能再兜底一次完整克隆），
+ *  这里留足余量，防止 IPC 响应丢失后按钮永远转圈。 */
+const INSTALL_TIMEOUT_MS = 300_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        window.clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
 
 const PROVIDERS: { value: MarketProvider; label: string; hint: string }[] = [
   { value: "skillssh", label: "skills.sh", hint: "国际主流,安装量排行(Vercel)" },
@@ -39,9 +97,13 @@ export function renderMarket(mount: HTMLElement): void {
   let provider: MarketProvider = "skillssh";
   let board: Board = "all";
   let query = "";
+  let page = 1;
+  let total = 0;
+  let hasMore = false;
   let entries: MarketEntry[] = [];
   let registry: MarketRecord[] = [];
   let loading = false;
+  let refreshing = false;
   let errorMsg = "";
   const installing = new Set<string>(); // entry.id
   let reqSeq = 0;
@@ -59,12 +121,17 @@ export function renderMarket(mount: HTMLElement): void {
     b.textContent = p.label;
     b.addEventListener("click", () => {
       if (provider === p.value) return;
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
       provider = p.value;
-      // 换源后原搜索词不通用,清掉回到榜单态。
+      // 换源后原搜索词不通用,清掉回到榜单第 1 页。
       query = "";
+      page = 1;
       searchInput.value = "";
       syncTabs();
-      void load();
+      void load({ scrollTop: true });
     });
     providerTabs.append(b);
   }
@@ -102,72 +169,238 @@ export function renderMarket(mount: HTMLElement): void {
   list.className = "mkt-list";
   view.append(list);
 
+  const pager = document.createElement("div");
+  pager.className = "mkt-pager";
+  view.append(pager);
+
   const searchInput = head.querySelector<HTMLInputElement>("[data-input='search']")!;
+  const refreshBtn = head.querySelector<HTMLButtonElement>("[data-action='refresh']");
   const marketUrl = () =>
     provider === "skillhub" ? "https://skillhub.cloud.tencent.com/skills" : provider === "clawhub" ? "https://clawhub.ai" : "https://www.skills.sh";
   const providerLabel = () => PROVIDERS.find((p) => p.value === provider)?.label ?? provider;
+  /** 设置里的市场安装仓库；空 id = 中央仓库。 */
+  const marketTarget = (): { name: string; path: string } => {
+    const id = getMarketTargetSourceId();
+    if (!id) return { name: "中央仓库", path: getVaultPath() };
+    const source = store.get().sources.find((s) => s.kind === "local" && s.id === id);
+    return source ? { name: source.name, path: source.location } : { name: "所选仓库", path: "" };
+  };
+
+  /** 第一次安装时提示「默认安装位置可配置」；已自定义过目标就不再打扰。 */
+  function shouldShowLocationHint(): boolean {
+    if (getMarketTargetSourceId()) return false;
+    if (!marketTarget().path) return false;
+    if (locationHintShownThisSession) return false;
+    try {
+      return localStorage.getItem(LOCATION_HINT_KEY) !== "1";
+    } catch {
+      return true;
+    }
+  }
+
+  function markLocationHintShown(): void {
+    locationHintShownThisSession = true;
+    try {
+      localStorage.setItem(LOCATION_HINT_KEY, "1");
+    } catch {
+      // localStorage 不可用时至少本次会话不再重复提示。
+    }
+  }
+
+  /** 首次安装前的说明弹窗：取消 / 去设置 / 继续安装。 */
+  function openLocationHint(): Promise<"install" | "settings" | "cancel"> {
+    const target = marketTarget();
+    return new Promise((resolve) => {
+      let done = false;
+      let modal: { close: () => void } | null = null;
+      const finish = (choice: "install" | "settings" | "cancel") => {
+        if (done) return;
+        done = true;
+        modal?.close();
+        resolve(choice);
+      };
+
+      const body = document.createElement("div");
+      body.className = "col";
+      body.style.gap = "8px";
+      body.innerHTML = `
+        <p class="field__hint" style="margin:0">
+          市场技能默认安装到「${escapeHtml(target.name)}」（${escapeHtml(tildePath(target.path))}）。
+        </p>
+        <p class="field__hint" style="margin:0">
+          安装位置可以在设置里切换成任意本地仓库。本次安装会进入上面显示的仓库；也可以先去设置改好再回来安装。
+        </p>
+      `;
+
+      const footer = document.createElement("div");
+      footer.style.cssText = "display:flex;gap:8px;justify-content:flex-end;width:100%";
+      footer.innerHTML = `
+        <button class="btn btn--ghost" data-act="cancel">取消</button>
+        <button class="btn btn--ghost" data-act="settings"><span data-icon="settings" data-size="14"></span>去设置</button>
+        <button class="btn btn--primary" data-act="install"><span data-icon="download" data-size="14"></span>继续安装</button>
+      `;
+      footer.querySelector("[data-act='cancel']")!.addEventListener("click", () => finish("cancel"));
+      footer.querySelector("[data-act='settings']")!.addEventListener("click", () => finish("settings"));
+      footer.querySelector("[data-act='install']")!.addEventListener("click", () => finish("install"));
+
+      modal = openModal({
+        title: "默认安装位置可配置",
+        body,
+        footer,
+        width: 520,
+        onClose: () => finish("cancel"),
+      });
+    });
+  }
+
+  /** 跳到设置 → 同步，并把「市场安装仓库」滚到视野内。 */
+  function goToMarketSettings(): void {
+    location.hash = "#/settings/general";
+    window.setTimeout(() => {
+      const el = document.querySelector<HTMLSelectElement>("[data-market-target]");
+      if (!el) return;
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+      el.focus({ preventScroll: true });
+    }, 120);
+  }
 
   // ------------------------------------------------------------------
   // 数据
   // ------------------------------------------------------------------
 
+  let disposed = false;
+
   async function loadRegistry() {
     try {
-      registry = await api.marketRegistry();
+      const next = await api.marketRegistry();
+      if (disposed) return;
+      registry = next;
     } catch {
+      if (disposed) return;
       registry = [];
     }
   }
 
-  /** entry.id 已在库里 = 登记表命中且 market 来源下该目录仍存在。 */
+  /** entry.id 已在库里 = 登记表命中（仓库根 + 目录）且该来源下目录仍存在。 */
   function installedKeys(): Set<string> {
     const snap = store.get();
-    const marketLoc = `${snap.data_dir.replace(/\/$/, "")}/market`;
-    const src = snap.sources.find((s) => s.kind === "local" && s.location === marketLoc);
+    const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
+    const sourceByLocation = new Map<string, string>();
+    for (const source of snap.sources) {
+      if (source.kind === "local") sourceByLocation.set(norm(source.location), source.id);
+    }
+    const dirsBySource = new Map<string, Set<string>>();
+    const dirsFor = (sourceId: string) => {
+      let dirs = dirsBySource.get(sourceId);
+      if (!dirs) {
+        dirs = new Set(
+          snap.skills
+            .filter((s) => s.source_id === sourceId)
+            .map((s) => s.relative_path.replace(/\/+$/, "")),
+        );
+        dirsBySource.set(sourceId, dirs);
+      }
+      return dirs;
+    };
     const out = new Set<string>();
-    if (!src) return out;
-    const dirs = new Set(
-      snap.skills.filter((s) => s.source_id === src.id).map((s) => s.relative_path.replace(/\/+$/, "")),
-    );
-    for (const r of registry) {
-      if (dirs.has(r.dir)) out.add(`${r.provider || "skillssh"}:${r.source}/${r.skill_id}`);
+    for (const record of registry) {
+      const sourceId = sourceByLocation.get(norm(record.root ?? ""));
+      if (!sourceId || !dirsFor(sourceId).has(record.dir)) continue;
+      out.add(`${record.provider || "skillssh"}:${record.source}/${record.skill_id}`);
     }
     return out;
   }
 
-  async function load() {
+  /** 本地库里与市场条目同名（显示名或目录名/slug）的技能。 */
+  function localNameMatches(entry: MarketEntry): Skill[] {
+    const norm = (s: string) => s.trim().toLowerCase();
+    const wantedName = norm(entry.name);
+    const wantedSlug = norm(entry.skill_id);
+    const dirOf = (skill: Skill) => {
+      const parts = skill.relative_path.split(/[\\/]/);
+      return norm(parts[parts.length - 1] ?? "");
+    };
+    return store.get().skills.filter((skill) => {
+      if (wantedName && norm(skill.name) === wantedName) return true;
+      return wantedSlug !== "" && dirOf(skill) === wantedSlug;
+    });
+  }
+
+  function sourceName(sourceId: string): string {
+    return store.get().sources.find((source) => source.id === sourceId)?.name ?? "未知来源";
+  }
+
+  function totalPages(): number {
+    const byTotal = total > 0 ? Math.ceil(total / PAGE_SIZE) : 1;
+    return hasMore ? Math.max(byTotal, page + 1) : Math.max(1, byTotal);
+  }
+
+  function goToPage(next: number) {
+    const maxPage = totalPages();
+    const target = Math.max(1, Math.min(next, maxPage));
+    if (target === page) return;
+    page = target;
+    void load({ scrollTop: true });
+  }
+
+  async function load(opts?: { forceRefresh?: boolean; scrollTop?: boolean }) {
+    const forceRefresh = opts?.forceRefresh ?? false;
     const seq = ++reqSeq;
-    const key = cacheKey(provider, board, query);
-    const cached = marketCache.get(key);
+    const targetPage = page;
+    const key = cacheKey(provider, board, query, targetPage);
+    const cached = forceRefresh ? undefined : marketCache.get(key);
     const fresh = cached && Date.now() - cached.at < CACHE_TTL_MS;
+
+    if (opts?.scrollTop) {
+      mount.scrollTop = 0;
+    }
+
     if (cached) {
       loading = false;
+      refreshing = !fresh;
       errorMsg = "";
-      entries = cached.entries;
+      entries = cached.data.entries;
+      page = cached.data.page;
+      total = cached.data.total;
+      hasMore = cached.data.has_more;
       paint();
       if (fresh) return;
     } else {
+      // 未命中缓存：立即清空上一个市场/上一页的旧内容，展示明确加载态，
+      // 避免切换市场有延迟时一直停留在旧市场内容上。
+      entries = [];
+      total = 0;
+      hasMore = false;
       loading = true;
+      refreshing = false;
       errorMsg = "";
       paint();
     }
     try {
       const q = query.trim();
       const result = q
-        ? await api.marketSearch(provider, q, 60)
-        : await api.marketLeaderboard(provider, board);
-      if (seq !== reqSeq) return;
-      marketCache.set(key, { at: Date.now(), entries: result });
-      entries = result;
+        ? await api.marketSearch(provider, q, targetPage, PAGE_SIZE, forceRefresh)
+        : await api.marketLeaderboard(provider, board, targetPage, PAGE_SIZE, forceRefresh);
+      if (disposed || seq !== reqSeq) return;
+      const actualKey = cacheKey(provider, board, query, result.page);
+      marketCache.set(actualKey, { at: Date.now(), data: result });
+      entries = result.entries;
+      page = result.page;
+      total = result.total;
+      hasMore = result.has_more;
       loading = false;
+      refreshing = false;
       paint();
     } catch (e) {
-      if (seq !== reqSeq) return;
+      if (disposed || seq !== reqSeq) return;
       if (!cached) {
         entries = [];
+        total = 0;
+        hasMore = false;
         errorMsg = String(e);
       }
       loading = false;
+      refreshing = false;
       paint();
     }
   }
@@ -177,8 +410,9 @@ export function renderMarket(mount: HTMLElement): void {
     debounceTimer = window.setTimeout(() => {
       debounceTimer = null;
       query = searchInput.value;
+      page = 1;
       syncTabs();
-      void load();
+      void load({ scrollTop: true });
     }, SEARCH_DEBOUNCE_MS);
   }
 
@@ -197,9 +431,17 @@ export function renderMarket(mount: HTMLElement): void {
       if (b.dataset.provider === provider) b.setAttribute("data-active", "true");
       else b.removeAttribute("data-active");
     }
+    if (refreshBtn) {
+      refreshBtn.disabled = loading || refreshing;
+      const icon = refreshBtn.querySelector(".icon");
+      icon?.classList.toggle("is-spinning", loading || refreshing);
+    }
     const label = head.querySelector<HTMLElement>("[data-market-label]");
     if (label) label.textContent = providerLabel();
-    note.textContent = `安装 = 把该 skill 复制到本机「Skill 市场」来源(${tildePath(`${store.get().data_dir}/market`)})，之后在「skills」库里软链安装到各 agent；更新在市场重新点安装即可。`;
+    const target = marketTarget();
+    note.textContent = target.path
+      ? `安装 = 把该 skill 复制到「${target.name}」（${tildePath(target.path)}），之后在「skills」库里软链安装到各 agent；默认中央仓库，可在设置里切换。更新在市场重新点安装即可。`
+      : `市场安装仓库已不存在，请到「设置 → 同步 → 市场安装仓库」重新选择。`;
   }
 
   // ------------------------------------------------------------------
@@ -207,47 +449,118 @@ export function renderMarket(mount: HTMLElement): void {
   // ------------------------------------------------------------------
 
   function paint() {
-    syncTabs();
-    list.innerHTML = "";
+    if (disposed) return;
+    preserveScroll(mount, () => {
+      syncTabs();
+      list.innerHTML = "";
+      pager.innerHTML = "";
+      pager.hidden = true;
 
-    if (loading && entries.length === 0) {
-      list.innerHTML = `<div class="empty"><p class="empty__sub">正在加载市场数据…</p></div>`;
-      return;
-    }
-    if (errorMsg) {
-      list.innerHTML = `
-        <div class="empty">
-          <div class="empty__icon" data-icon="alert" data-size="22"></div>
-          <h2 class="empty__title">市场数据拉取失败</h2>
-          <p class="empty__sub">${escapeHtml(errorMsg)}</p>
-        </div>`;
+      if (loading) {
+        const searching = !!query.trim();
+        const label = providerLabel();
+        const hint = searching
+          ? `正在 ${label} 搜索「${query.trim()}」…`
+          : page > 1
+            ? `正在加载 ${label} 第 ${page} 页…`
+            : `正在加载 ${label} 市场数据…`;
+        list.innerHTML = `
+          <div class="mkt-loading" role="status" aria-live="polite">
+            <span class="spinner mkt-loading__spinner" aria-hidden="true"></span>
+            <span class="mkt-loading__text">${escapeHtml(hint)}</span>
+          </div>`;
+        return;
+      }
+      if (errorMsg) {
+        list.innerHTML = `
+          <div class="empty">
+            <div class="empty__icon" data-icon="alert" data-size="22"></div>
+            <h2 class="empty__title">市场数据拉取失败</h2>
+            <p class="empty__sub">${escapeHtml(errorMsg)}</p>
+            <button class="btn btn--ghost btn--sm" data-action="retry" style="margin-top:12px">
+              <span data-icon="refresh" data-size="13"></span>重试
+            </button>
+          </div>`;
+        list.querySelector("[data-action='retry']")?.addEventListener("click", () => {
+          invalidateCache(provider, board, query);
+          void load({ forceRefresh: true });
+        });
+        paintIcons(list);
+        return;
+      }
+      if (entries.length === 0) {
+        list.innerHTML = `
+          <div class="empty">
+            <div class="empty__icon" data-icon="search" data-size="22"></div>
+            <h2 class="empty__title">没有找到匹配的 skill</h2>
+            <p class="empty__sub">换个关键词试试,或清空搜索看榜单。</p>
+          </div>`;
+        paintIcons(list);
+        return;
+      }
+
+      const installed = installedKeys();
+      const offset = (page - 1) * PAGE_SIZE;
+      entries.forEach((entry, i) => list.append(renderRow(entry, offset + i + 1, installed.has(entry.id))));
+      paintPager(offset);
       paintIcons(list);
-      return;
-    }
-    if (entries.length === 0) {
-      list.innerHTML = `
-        <div class="empty">
-          <div class="empty__icon" data-icon="search" data-size="22"></div>
-          <h2 class="empty__title">没有找到匹配的 skill</h2>
-          <p class="empty__sub">换个关键词试试,或清空搜索看榜单。</p>
-        </div>`;
-      paintIcons(list);
-      return;
+    });
+  }
+
+  function paintPager(offset: number) {
+    const pages = totalPages();
+    const start = offset + 1;
+    const end = offset + entries.length;
+    const effectiveTotal = Math.max(total, end);
+
+    pager.hidden = false;
+    const info = document.createElement("div");
+    info.className = "mkt-pager__info";
+    info.textContent = `第 ${start}–${end} 条，共 ${effectiveTotal} 条`;
+    pager.append(info);
+
+    if (pages <= 1) return;
+
+    const nav = document.createElement("div");
+    nav.className = "mkt-pager__nav";
+    nav.setAttribute("role", "navigation");
+    nav.setAttribute("aria-label", "市场翻页");
+
+    const prevBtn = document.createElement("button");
+    prevBtn.className = "mkt-page-btn mkt-page-btn--step";
+    prevBtn.textContent = "上一页";
+    prevBtn.disabled = page <= 1;
+    prevBtn.addEventListener("click", () => goToPage(page - 1));
+    nav.append(prevBtn);
+
+    for (const item of buildPageWindow(page, pages)) {
+      if (item === "...") {
+        const dots = document.createElement("span");
+        dots.className = "mkt-page-ellipsis";
+        dots.textContent = "…";
+        dots.setAttribute("aria-hidden", "true");
+        nav.append(dots);
+      } else {
+        const btn = document.createElement("button");
+        btn.className = "mkt-page-btn";
+        btn.textContent = String(item);
+        if (item === page) {
+          btn.setAttribute("data-active", "true");
+          btn.setAttribute("aria-current", "page");
+        }
+        btn.addEventListener("click", () => goToPage(item));
+        nav.append(btn);
+      }
     }
 
-    const installed = installedKeys();
-    const searching = !!query.trim();
-    const capped = provider === "skillssh" && !searching;
-    const visible = capped ? entries.slice(0, BOARD_DISPLAY_LIMIT) : entries;
-    visible.forEach((entry, i) => list.append(renderRow(entry, i + 1, installed.has(entry.id))));
-    if (capped && entries.length > visible.length) {
-      const foot = document.createElement("div");
-      foot.className = "mkt-note";
-      foot.style.padding = "10px 16px";
-      foot.textContent = `榜单仅展示前 ${BOARD_DISPLAY_LIMIT} 条,更多请用搜索。`;
-      list.append(foot);
-    }
-    paintIcons(list);
+    const nextBtn = document.createElement("button");
+    nextBtn.className = "mkt-page-btn mkt-page-btn--step";
+    nextBtn.textContent = "下一页";
+    nextBtn.disabled = page >= pages && !hasMore;
+    nextBtn.addEventListener("click", () => goToPage(page + 1));
+    nav.append(nextBtn);
+
+    pager.append(nav);
   }
 
   function renderRow(entry: MarketEntry, idx: number, installed: boolean): HTMLElement {
@@ -281,7 +594,7 @@ export function renderMarket(mount: HTMLElement): void {
       btn.className = "btn btn--primary btn--sm";
       btn.disabled = busy;
       btn.innerHTML = busy
-        ? `<span class="icon" data-icon="refresh" data-size="13"></span>安装中…`
+        ? `<span class="icon is-spinning" data-icon="refresh" data-size="13"></span>安装中…`
         : `<span class="icon" data-icon="download" data-size="13"></span>安装`;
       btn.addEventListener("click", () => void install(entry));
       action.append(btn);
@@ -301,15 +614,49 @@ export function renderMarket(mount: HTMLElement): void {
 
   async function install(entry: MarketEntry) {
     if (installing.has(entry.id)) return;
+
+    // 第一次从市场安装：先说明默认安装位置可配置，并给出去设置的入口。
+    if (shouldShowLocationHint()) {
+      markLocationHintShown();
+      const choice = await openLocationHint();
+      if (choice === "cancel") return;
+      if (choice === "settings") {
+        goToMarketSettings();
+        return;
+      }
+    }
+
+    // 本地已有同名技能时先确认：市场安装不会覆盖它，而是再放一份（目录重名
+    // 自动加 -N 后缀），两份会同时出现在库里。让用户明确知道这个后果。
+    const duplicates = localNameMatches(entry);
+    if (duplicates.length > 0) {
+      const shown = duplicates
+        .slice(0, 3)
+        .map((skill) => `「${skill.name}」（${sourceName(skill.source_id)}）`)
+        .join("、");
+      const more = duplicates.length > 3 ? ` 等 ${duplicates.length} 个` : "";
+      const target = marketTarget();
+      const ok = await ask(
+        `本地已有同名技能：${shown}${more}。\n\n继续安装会在「${target.name}」再放一份（目录重名时自动加 -2 后缀），两份会同时出现在库里。仍要安装吗？`,
+        { title: "本地已有同名技能", kind: "warning", okLabel: "仍要安装", cancelLabel: "取消" },
+      );
+      if (!ok) return;
+    }
+
     installing.add(entry.id);
     paint();
     try {
-      const outcome = await api.installMarketSkill(entry.provider, entry.source, entry.skill_id);
+      const outcome = await withTimeout(
+        api.installMarketSkill(entry.provider, entry.source, entry.skill_id),
+        INSTALL_TIMEOUT_MS,
+        "安装超时：下载 300 秒内未完成，请检查网络后重试",
+      );
       await Promise.all([store.refresh(), loadRegistry()]);
+      const target = marketTarget();
       toast(
         outcome.replaced
           ? `已更新「${outcome.name}」(${outcome.files} 个文件)`
-          : `已安装「${outcome.name}」到 Skill 市场(${outcome.files} 个文件),可到 skills 页安装到 agent`,
+          : `已安装「${outcome.name}」到${target.name}(${outcome.files} 个文件),可到 skills 页安装到 agent`,
         "success",
       );
     } catch (e) {
@@ -325,9 +672,9 @@ export function renderMarket(mount: HTMLElement): void {
   // ------------------------------------------------------------------
 
   searchInput.addEventListener("input", scheduleSearch);
-  head.querySelector("[data-action='refresh']")?.addEventListener("click", () => {
-    marketCache.delete(cacheKey(provider, board, query));
-    void load();
+  refreshBtn?.addEventListener("click", () => {
+    invalidateCache(provider, board, query);
+    void load({ forceRefresh: true });
   });
   head.querySelector("[data-action='open-market']")?.addEventListener("click", () => {
     void api.openPath(marketUrl()).catch((err) => toast(String(err), "error"));
@@ -337,19 +684,21 @@ export function renderMarket(mount: HTMLElement): void {
       const val = b.dataset.board as Board;
       if (provider !== "skillssh" || query.trim() || val === board) return;
       board = val;
+      page = 1;
       syncTabs();
-      void load();
+      void load({ scrollTop: true });
     });
   }
 
   // 路由切换时清理定时器;store 刷新(如后台扫描完成)时重绘按钮状态。
   const unsubscribe = store.subscribe(() => {
-    if (!loading) paint();
+    if (!disposed && !loading) paint();
   });
   mount.addEventListener("cleanup", () => {
+    disposed = true;
     unsubscribe();
     if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-  });
+  }, { once: true });
 
   // 首帧:登记表 + 榜单并行拉。
   void (async () => {

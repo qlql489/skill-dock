@@ -19,11 +19,16 @@ import type {
   BatchResult,
   ApplyOutcome,
   SkillTargetDiff,
+  CopyPlan,
+  CopyDecision,
+  CopyAgentSkillsResult,
   PendingReport as PendingReportT,
   SourceUpdatePreview as SourceUpdatePreviewT,
   SkillMatch,
   DiscoveredSkillGroup,
   AdoptResult,
+  BatchAdoptResult,
+  MigrateSkillResult,
   LocalSkillMeta,
   Project as ProjectT,
   ProjectOverview as ProjectOverviewT,
@@ -31,12 +36,26 @@ import type {
   ProjectSlotInfo as ProjectSlotInfoT,
   ProjectDoc as ProjectDocT,
   MarketEntry as MarketEntryT,
+  MarketPage as MarketPageT,
   MarketProvider as MarketProviderT,
   MarketRecord as MarketRecordT,
   MarketInstallOutcome as MarketInstallOutcomeT,
+  MarketTargetInfo as MarketTargetInfoT,
+  BuiltinSkillOutcome as BuiltinSkillOutcomeT,
+  ProxySettings as ProxySettingsT,
   PathInsight as PathInsightT,
   TargetUpdateResult as TargetUpdateResultT,
   BuiltinDirInfo as BuiltinDirInfoT,
+  MigrateVaultResult as MigrateVaultResultT,
+  LocalGitStatus as LocalGitStatusT,
+  LocalGitBindResult as LocalGitBindResultT,
+  LocalGitSyncResult as LocalGitSyncResultT,
+  StateExportSnapshot as StateExportSnapshotT,
+  ExportFileSummary as ExportFileSummaryT,
+  ImportPlan as ImportPlanT,
+  ManifestReconcilePreview as ManifestReconcilePreviewT,
+  ExecuteImportRequest as ExecuteImportRequestT,
+  ImportExecutionReport as ImportExecutionReportT,
 } from "./types";
 
 export const api = {
@@ -51,6 +70,19 @@ export const api = {
 
   retryCloneSource: (id: string) =>
     invoke<void>("retry_clone_source", { id }),
+
+  updateGithubSource: (
+    id: string,
+    url: string,
+    branch?: string | null,
+    name?: string | null,
+  ) =>
+    invoke<Source>("update_github_source", {
+      id,
+      url,
+      branch: branch ?? null,
+      name: name ?? null,
+    }),
 
   removeSource:    (id: string) => invoke<void>("remove_source", { id }),
   rescanSource:    (id: string) => invoke<Skill[]>("rescan_source", { id }),
@@ -146,6 +178,18 @@ export const api = {
       req: { source_id: sourceId, target_id: targetId },
     }),
 
+  /** 跨 Agent 复制：预检来源 Agent 的托管技能 × 目标 Agent 的占用情况。 */
+  planAgentCopy: (fromTargetId: string, toTargetIds: string[]) =>
+    invoke<CopyPlan>("plan_agent_copy", {
+      req: { from_target_id: fromTargetId, to_target_ids: toTargetIds },
+    }),
+
+  /** 跨 Agent 复制：按预检决策执行；replace=true 的冲突项先备份再替换。 */
+  copyAgentSkills: (fromTargetId: string, toTargetIds: string[], decisions: CopyDecision[]) =>
+    invoke<CopyAgentSkillsResult>("copy_agent_skills", {
+      req: { from_target_id: fromTargetId, to_target_ids: toTargetIds, decisions },
+    }),
+
   uninstallSourceGroup: (sourceId: string, targetId: string) =>
     invoke<number>("uninstall_source_group", {
       req: { source_id: sourceId, target_id: targetId },
@@ -156,14 +200,20 @@ export const api = {
       req: { source_id: sourceId, target_id: "" },
     }),
 
+  /** 关闭更新预览弹窗时调用：终止该来源还在跑的预览 git（防锁冲突）。 */
+  cancelSourceUpdatePreview: (sourceId: string) =>
+    invoke<void>("cancel_source_update_preview", { sourceId }),
+
   uninstallSourceGroupAll: (sourceId: string) =>
     invoke<{ removed: number; failed: string[] }>("uninstall_source_group_all", { sourceId }),
 
   setSourceMode: (sourceId: string, mode: "flat" | "grouped") =>
     invoke<void>("set_source_mode", { req: { source_id: sourceId, mode } }),
 
-  setSourceAutoSync: (sourceId: string, targetIds: string[]) =>
-    invoke<void>("set_source_auto_sync", { req: { source_id: sourceId, target_ids: targetIds } }),
+  setSourceAutoSync: (sourceId: string, targetIds: string[], installExisting = false) =>
+    invoke<void>("set_source_auto_sync", {
+      req: { source_id: sourceId, target_ids: targetIds, install_existing: installExisting },
+    }),
 
   checkUpdates:    () => invoke<UpdateReport>("check_updates"),
 
@@ -219,6 +269,11 @@ export const api = {
     invoke<DiscoveredSkillGroup[]>("discover_local_skills", { includeDisabled }),
   adoptLocalSkill: (realPath: string, destSourceId: string | null) =>
     invoke<AdoptResult>("adopt_local_skill", { req: { real_path: realPath, dest_source_id: destSourceId } }),
+  adoptLocalSkills: (realPaths: string[], destSourceId: string | null) =>
+    invoke<BatchAdoptResult>("adopt_local_skills", { req: { real_paths: realPaths, dest_source_id: destSourceId } }),
+  /** 将本地仓库中的 skill 迁移到另一个本地仓库，同步改指所有关联软链。 */
+  migrateLocalSkill: (skillId: string, destSourceId: string | null) =>
+    invoke<MigrateSkillResult>("migrate_local_skill", { req: { skill_id: skillId, dest_source_id: destSourceId } }),
   /** 未纳管 skill 的详情元数据（按磁盘路径）。 */
   localSkillMeta: (rootPath: string) =>
     invoke<LocalSkillMeta>("local_skill_meta", { rootPath }),
@@ -241,14 +296,65 @@ export const api = {
   setShowLinkedAgents: (enabled: boolean) =>
     invoke<void>("set_show_linked_agents", { enabled }),
 
+  /** 写入/更新内置 skilldock skill（内容没变就是 no-op）。 */
+  installBuiltinSkill: () => invoke<BuiltinSkillOutcomeT>("install_builtin_skill"),
+  getSkilldockSkillPrompted: () => invoke<boolean>("get_skilldock_skill_prompted"),
+  setSkilldockSkillPrompted: (prompted: boolean) =>
+    invoke<void>("set_skilldock_skill_prompted", { prompted }),
+
   /** 关联/解除关联到共享目录节点；nodeId=null 解除。返回更新后的 target。 */
   setTargetLink: (id: string, nodeId: string | null) =>
     invoke<AgentTarget>("set_target_link", { id, nodeId }),
 
-  /** 收编默认目的地（中央仓库）。返回生效路径（配置值或内置默认）。 */
+  /** 收编默认目的地（中央仓库）。返回生效路径（配置值或内置默认 ~/SkillDock/skills）。 */
   getVaultPath: () => invoke<string>("get_vault_path"),
-  /** 空串 = 恢复内置默认中央仓库；支持 ~ 开头。 */
+  /** 获取内置默认中央仓库路径（~/SkillDock/skills）。 */
+  getDefaultVaultPath: () => invoke<string>("get_default_vault_path"),
+  /** 空串 = 恢复内置默认中央仓库；支持 ~ 开头（只改配置不移动文件）。 */
   setVaultPath: (path: string) => invoke<void>("set_vault_path", { path }),
+  /** 更改并可选迁移中央仓库（移动文件 + 自动重连软链 + 更新来源）。 */
+  migrateVaultPath: (path: string, moveFiles: boolean) =>
+    invoke<MigrateVaultResultT>("migrate_vault_path", { path, moveFiles }),
+
+  // ----- 本地/中央仓库 Git 双向同步（git_sync.rs）-----
+
+  getLocalGitStatus: (sourceId: string, fetchRemote = false) =>
+    invoke<LocalGitStatusT>("get_local_git_status", { sourceId, fetchRemote }),
+  bindLocalGitRemote: (sourceId: string, remoteUrl: string, branch?: string | null) =>
+    invoke<LocalGitBindResultT>("bind_local_git_remote", {
+      sourceId,
+      remoteUrl,
+      branch: branch ?? null,
+    }),
+  unbindLocalGitRemote: (sourceId: string) =>
+    invoke<void>("unbind_local_git_remote", { sourceId }),
+  syncLocalGit: (sourceId: string, commitMessage?: string | null, mode: "sync" | "pull" | "push" = "sync") =>
+    invoke<LocalGitSyncResultT>("sync_local_git", {
+      sourceId,
+      commitMessage: commitMessage ?? null,
+      mode,
+    }),
+
+  // ----- 跨机状态导出与导入（migration.rs）-----
+
+  pickExportSavePath: () => invoke<string | null>("pick_export_save_path"),
+  pickImportFile: () => invoke<string | null>("pick_import_file"),
+  previewExportState: () => invoke<StateExportSnapshotT>("preview_export_state"),
+  exportStateToFile: (filePath: string) =>
+    invoke<ExportFileSummaryT>("export_state_to_file", { filePath }),
+  inspectImportSnapshot: (filePath: string) =>
+    invoke<ImportPlanT>("inspect_import_snapshot", { filePath }),
+  executeImportPlan: (req: ExecuteImportRequestT) =>
+    invoke<ImportExecutionReportT>("execute_import_plan", { req }),
+  getVaultSyncManifest: () => invoke<boolean>("get_vault_sync_manifest"),
+  setVaultSyncManifest: (enabled: boolean) =>
+    invoke<void>("set_vault_sync_manifest", { enabled }),
+  previewVaultManifest: () =>
+    invoke<ManifestReconcilePreviewT | null>("preview_vault_manifest"),
+  applyVaultManifestAuto: (filePath?: string | null) =>
+    invoke<ImportExecutionReportT>("apply_vault_manifest_auto", {
+      filePath: filePath ?? null,
+    }),
 
   // ----- 项目级 skill 管理(projects.rs)-----
 
@@ -287,11 +393,35 @@ export const api = {
 
   // ----- Skill 市场(skills.sh / 腾讯 SkillHub / ClawHub)-----
 
-  marketSearch:     (provider: MarketProviderT, query: string, limit = 30) =>
-    invoke<MarketEntryT[]>("market_search", { provider, query, limit }),
-  marketLeaderboard: (provider: MarketProviderT, board: "all" | "trending" | "hot") =>
-    invoke<MarketEntryT[]>("market_leaderboard", { provider, board }),
+  marketSearch: (
+    provider: MarketProviderT,
+    query: string,
+    page = 1,
+    pageSize = 30,
+    forceRefresh = false,
+  ) =>
+    invoke<MarketPageT>("market_search", { provider, query, page, pageSize, forceRefresh }),
+  marketLeaderboard: (
+    provider: MarketProviderT,
+    board: "all" | "trending" | "hot",
+    page = 1,
+    pageSize = 30,
+    forceRefresh = false,
+  ) =>
+    invoke<MarketPageT>("market_leaderboard", { provider, board, page, pageSize, forceRefresh }),
   marketRegistry:   () => invoke<MarketRecordT[]>("market_registry"),
+  /** 市场安装目标：空 source_id = 中央仓库。 */
+  getMarketTarget:  () => invoke<MarketTargetInfoT>("get_market_target"),
+  /** 切换市场安装仓库；空串 = 中央仓库，非空必须是已注册本地来源 id。 */
+  setMarketTarget:  (sourceId: string) => invoke<void>("set_market_target", { sourceId }),
   installMarketSkill: (provider: MarketProviderT, source: string, skillId: string) =>
     invoke<MarketInstallOutcomeT>("install_market_skill", { provider, source, skillId }),
+
+  // ----- 网络代理 ----
+
+  getProxySettings: () => invoke<ProxySettingsT>("get_proxy_settings"),
+  /** enabled=false = 直连；url 留空 = 自动探测本地常见端口。 */
+  setProxySettings: (enabled: boolean, url: string) =>
+    invoke<ProxySettingsT>("set_proxy_settings", { enabled, url }),
+  detectProxy: () => invoke<ProxySettingsT>("detect_proxy"),
 };

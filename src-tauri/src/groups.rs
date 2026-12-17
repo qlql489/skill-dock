@@ -132,7 +132,7 @@ pub struct ApplyGroupRequest {
 /// 组合级一键应用/停用。activate=true 时对每个勾选 target × 组合内每个
 /// skill 补齐缺失的软链（幂等）；false 时反向拆除。行为模仿用户手动逐个
 /// 操作的最终状态，但只花一次锁 + 一次 save。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn apply_group(
     req: ApplyGroupRequest,
     state: State<'_, Arc<AppState>>,
@@ -328,7 +328,7 @@ pub struct BatchResult {
 /// 保护逻辑在后端 [`crate::symlinks`] 里，无法绕过；`replace` 分区允许
 /// 顶掉"他人软链"（只删链接本身），对应预览里 occupied 且用户确认过的格
 /// 子。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn apply_cells(req: ApplyCellsRequest, state: State<'_, Arc<AppState>>) -> Result<BatchResult, String> {
     let mut result = BatchResult { installed: 0, removed: 0, failures: Vec::new() };
     {
@@ -554,9 +554,27 @@ pub(crate) fn trash_dir(dir: &std::path::Path) -> Result<(), String> {
     trash_or_remove(dir)
 }
 
+/// 解析 Linux FreeDesktop 废纸篓目录：优先 `$XDG_DATA_HOME/Trash/files`，
+/// 未设置或为空时回退 `~/.local/share/Trash/files`。
+#[allow(dead_code)]
+fn linux_trash_dir(xdg_data_home: Option<&str>, home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    if let Some(xdg) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(std::path::PathBuf::from(xdg).join("Trash").join("files"));
+    }
+    home.map(|h| h.join(".local").join("share").join("Trash").join("files"))
+}
+
 fn trash_or_remove(dir: &std::path::Path) -> Result<(), String> {
-    let home_trash = dirs::home_dir().map(|h| h.join(".Trash"));
-    trash_or_remove_into(dir, home_trash.as_deref())
+    #[cfg(target_os = "linux")]
+    let trash_dir = {
+        let xdg = std::env::var("XDG_DATA_HOME").ok();
+        let home = dirs::home_dir();
+        linux_trash_dir(xdg.as_deref(), home.as_deref())
+    };
+    #[cfg(not(target_os = "linux"))]
+    let trash_dir = dirs::home_dir().map(|h| h.join(".Trash"));
+
+    trash_or_remove_into(dir, trash_dir.as_deref())
 }
 
 fn trash_or_remove_into(dir: &std::path::Path, trash_root: Option<&std::path::Path>) -> Result<(), String> {
@@ -583,7 +601,7 @@ fn trash_or_remove_into(dir: &std::path::Path, trash_root: Option<&std::path::Pa
 
 /// 彻底删除一个 skill：先卸掉它在所有 agent 上的软链，再把源目录
 /// 移入废纸篓（跨卷失败则直接删除），并从库中移除。返回移除的软链数。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_skill_forever(req: crate::commands::DeleteSkillRequest, state: State<'_, Arc<AppState>>) -> Result<usize, String> {
     let (skill, removed_links) = {
         let mut guard = state.inner.write();
@@ -679,6 +697,25 @@ pub fn set_show_linked_agents(enabled: bool, state: State<'_, Arc<AppState>>) ->
     {
         let mut guard = state.inner.write();
         guard.ui.show_linked_agents = enabled;
+    }
+    state.save().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 首启的「安装 skilldock 内置 skill」提示是否已经展示过。
+#[tauri::command]
+pub fn get_skilldock_skill_prompted(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    Ok(state.snapshot().ui.skilldock_skill_prompted)
+}
+
+#[tauri::command]
+pub fn set_skilldock_skill_prompted(
+    prompted: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    {
+        let mut guard = state.inner.write();
+        guard.ui.skilldock_skill_prompted = prompted;
     }
     state.save().map_err(|e| e.to_string())?;
     Ok(())
@@ -823,5 +860,22 @@ mod tests {
         let root = tmpdir("noop");
         trash_or_remove_into(&root.join("nonexistent"), Some(&root.join("t"))).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn linux_trash_dir_respects_xdg_data_home_and_falls_back_to_local_share() {
+        let home = std::path::Path::new("/home/alice");
+        assert_eq!(
+            linux_trash_dir(Some("/custom/data"), Some(home)),
+            Some(std::path::PathBuf::from("/custom/data/Trash/files"))
+        );
+        assert_eq!(
+            linux_trash_dir(Some("  "), Some(home)),
+            Some(std::path::PathBuf::from("/home/alice/.local/share/Trash/files"))
+        );
+        assert_eq!(
+            linux_trash_dir(None, Some(home)),
+            Some(std::path::PathBuf::from("/home/alice/.local/share/Trash/files"))
+        );
     }
 }

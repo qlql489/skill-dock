@@ -22,6 +22,14 @@ export interface Source {
   clone_status: CloneStatus;
   clone_error: string | null;
   mode: SourceMode;
+  /** 自动安装目标 id；非空 = 监听该本地目录并增量安装新增 skill */
+  auto_sync_targets: string[];
+  /** 增量水位：target id → 已处理过的 skill id（只读观察，前端不修改） */
+  auto_synced: Record<string, string[]>;
+  /** 本地来源（含中央仓库）绑定的同步 Git 远端地址 */
+  git_remote?: string | null;
+  /** 本地来源（含中央仓库）绑定的同步分支 */
+  git_branch?: string | null;
 }
 
 export interface Skill {
@@ -227,6 +235,63 @@ export interface SkillTargetDiff {
   note: string | null;
 }
 
+// ---------------------------------------------------------------------------
+// 跨 Agent 复制安装：预检 + 执行结果
+// ---------------------------------------------------------------------------
+
+export type CopyPlanAction = "install" | "skip_installed" | "repair" | "conflict";
+
+export interface CopyPlanItem {
+  skill_id: string;
+  skill_name: string;
+  action: CopyPlanAction;
+  /** conflict 时: foreign_symlink | real_dir | real_file；其余为空串。 */
+  conflict_kind: string;
+  /** conflict 时: 被占用的安装位路径。 */
+  conflict_path: string;
+}
+
+export interface CopyPlanTarget {
+  target_id: string;
+  target_name: string;
+  /** 解析后与来源同一安装位（含关联同一共享节点）→ 整组跳过。 */
+  same_dest: boolean;
+  blocked: boolean;
+  blocked_reason: string;
+  items: CopyPlanItem[];
+}
+
+export interface CopyPlan {
+  from_target_id: string;
+  from_name: string;
+  skills: { id: string; name: string }[];
+  targets: CopyPlanTarget[];
+}
+
+export interface CopyDecision {
+  skill_id: string;
+  target_id: string;
+  replace: boolean;
+}
+
+export interface TargetCopyResult {
+  target_id: string;
+  target_name: string;
+  same_dest: boolean;
+  installed: number;
+  repaired: number;
+  skipped_installed: number;
+  skipped_conflict: number;
+  /** 替换时改名保留的原目录/原文件路径（未删除）。 */
+  backed_up: string[];
+  failed: string[];
+}
+
+export interface CopyAgentSkillsResult {
+  from_target_id: string;
+  targets: TargetCopyResult[];
+}
+
 export interface PendingEntry {
   skill_id: string;
   skill_name: string;
@@ -389,6 +454,38 @@ export interface AdoptResult {
   source_registered: boolean;
 }
 
+/** 批量收编单条结果。 */
+export interface BatchAdoptItemResult {
+  real_path: string;
+  ok: boolean;
+  new_path: string | null;
+  repointed: number;
+  moved_original: number;
+  error: string | null;
+}
+
+/** 批量收编汇总结果。 */
+export interface BatchAdoptResult {
+  items: BatchAdoptItemResult[];
+  succeeded: number;
+  failed: number;
+  repointed: number;
+  moved_original: number;
+  source_id: string | null;
+  source_registered: boolean;
+}
+
+/** 本地仓库 skill 迁移结果。 */
+export interface MigrateSkillResult {
+  old_skill_id: string;
+  new_skill_id: string;
+  old_source_id: string;
+  new_source_id: string;
+  new_path: string;
+  repointed: number;
+  source_registered: boolean;
+}
+
 /** skill 市场条目 —— 多市场源统一结构。 */
 export type MarketProvider = "skillssh" | "clawhub" | "skillhub";
 
@@ -407,15 +504,55 @@ export interface MarketEntry {
   is_official: boolean;
 }
 
+/** 市场列表/搜索分页返回结构。 */
+export interface MarketPage {
+  entries: MarketEntry[];
+  page: number;
+  page_size: number;
+  total: number;
+  has_more: boolean;
+}
+
 /** 已装市场技能的登记记录(后端 market/.market-registry.json)。 */
 export interface MarketRecord {
   provider: MarketProvider;
   source: string;
   skill_id: string;
-  /** market 根目录下的目录名。 */
+  /** 所在仓库根目录（绝对路径）。旧记录由后端补成旧 market 目录。 */
+  root: string;
+  /** 仓库根目录下的目录名。 */
   dir: string;
   commit: string | null;
   installed_at: string;
+}
+
+/** 市场安装目标（设置页/市场页提示用）。 */
+export interface MarketTargetInfo {
+  /** 空串 = 中央仓库。 */
+  source_id: string;
+  name: string;
+  path: string;
+  /** false = 所选来源已被删除，安装会报错，需重新选择。 */
+  valid: boolean;
+}
+
+/** 本机探测到的代理。 */
+export interface DetectedProxy {
+  url: string;
+  port: number;
+  /** "http" | "socks5" */
+  kind: string;
+}
+
+/** 网络代理设置与运行时状态。 */
+export interface ProxySettings {
+  enabled: boolean;
+  /** 用户填写值；空串 = 自动探测。 */
+  configured_url: string;
+  /** 实际生效地址；空串 = 直连/未检测到。 */
+  effective_url: string;
+  detected: DetectedProxy[];
+  detected_ready: boolean;
 }
 
 /** 市场安装结果。 */
@@ -427,4 +564,261 @@ export interface MarketInstallOutcome {
   /** true = 同源重装(覆盖更新);false = 首次安装。 */
   replaced: boolean;
   files: number;
+}
+
+/** install_builtin_skill 的返回：内置 skill 当前状态。 */
+export interface BuiltinSkillOutcome {
+  /** installed / updated / up-to-date / skipped-modified / foreign */
+  status: string;
+  path: string;
+  source_id: string | null;
+  skill_id: string | null;
+  changed: boolean;
+}
+
+/** migrate_vault_path 的返回结果。 */
+export interface MigrateVaultResult {
+  old_path: string;
+  new_path: string;
+  moved_entries: number;
+  repointed_links: number;
+  source_updated: boolean;
+}
+
+/** 本地/中央仓库 Git 同步变更文件条目。 */
+export interface LocalGitFileChange {
+  status: "added" | "modified" | "deleted" | "untracked" | "renamed" | "conflict" | string;
+  path: string;
+}
+
+export interface LocalGitCommit {
+  sha: string;
+  summary: string;
+}
+
+/** 本地/中央仓库 Git 同步状态。 */
+export interface LocalGitStatus {
+  source_id: string;
+  path: string;
+  is_vault: boolean;
+  is_git_repo: boolean;
+  remote_url: string | null;
+  branch: string | null;
+  state: "not_configured" | "synced" | "local_changes" | "remote_ahead" | "diverged" | "conflict" | "error" | string;
+  dirty_files: LocalGitFileChange[];
+  ahead: number;
+  behind: number;
+  remote_commits: LocalGitCommit[];
+  local_commits: LocalGitCommit[];
+  has_upstream: boolean;
+  error: string | null;
+  sync_manifest_enabled?: boolean;
+  manifest_pending_update?: boolean;
+  manifest_reconcile?: ManifestReconcilePreview | null;
+}
+
+export interface LocalGitBindResult {
+  source_id: string;
+  status: LocalGitStatus;
+  initialized_git: boolean;
+  wrote_gitignore: boolean;
+  note: string;
+}
+
+export interface LocalGitSyncResult {
+  committed: boolean;
+  pulled: boolean;
+  pushed: boolean;
+  commit_sha: string | null;
+  manifest_written?: boolean;
+  manifest_updated_from_remote?: boolean;
+  status: LocalGitStatus;
+}
+
+// ----- 跨机状态导出与导入（migration.rs）-----
+
+export interface ExportManagedSkill {
+  relative_path: string;
+  name: string;
+  description: string;
+}
+
+export interface ExportSource {
+  source_key: string;
+  role: "vault" | "local" | "github" | string;
+  name: string;
+  mode: SourceMode;
+  git_remote: string | null;
+  git_branch: string | null;
+  location_hint: string;
+  skills: ExportManagedSkill[];
+}
+
+export interface ExportTarget {
+  id: string;
+  name: string;
+  is_builtin: boolean;
+  is_shared_dir: boolean;
+  linked_to: string | null;
+  enabled: boolean;
+  skills_dir_hint: string;
+  extra_dirs_hint: string[];
+  description: string;
+  tag: string | null;
+}
+
+export interface ExportInstallation {
+  source_key: string;
+  skill_relative_path: string;
+  skill_name: string;
+  target_ids: string[];
+}
+
+export interface ExportSkillRef {
+  source_key: string;
+  relative_path: string;
+  name: string;
+}
+
+export interface ExportGroup {
+  name: string;
+  skills: ExportSkillRef[];
+}
+
+export interface StateExportSnapshot {
+  schema_version: number;
+  exported_at?: string | null;
+  app_version?: string;
+  sources: ExportSource[];
+  targets: ExportTarget[];
+  installations: ExportInstallation[];
+  groups: ExportGroup[];
+  hidden_skills: ExportSkillRef[];
+}
+
+export interface ExportFileSummary {
+  file_path: string;
+  source_count: number;
+  skill_count: number;
+  target_count: number;
+  installation_count: number;
+  group_count: number;
+  unbound_local_sources: string[];
+}
+
+export interface LocalAgentBrief {
+  id: string;
+  name: string;
+  skills_dir: string;
+  detected: boolean;
+  enabled: boolean;
+  is_shared_dir: boolean;
+}
+
+export interface ImportTargetPlan {
+  snapshot_id: string;
+  name: string;
+  is_builtin: boolean;
+  is_shared_dir: boolean;
+  linked_to: string | null;
+  snapshot_dir: string;
+  snapshot_dir_hint: string;
+  snapshot_dir_exists: boolean;
+  local_exists: boolean;
+  local_detected: boolean;
+  local_enabled: boolean;
+  local_dir: string | null;
+  dir_owner_id: string | null;
+  dir_owner_name: string | null;
+  installed_skill_count: number;
+  match_status: "matched_existing" | "path_mismatch" | "not_detected" | "custom_new" | string;
+  suggested_action: string;
+  suggested_map_target_id: string | null;
+  note: string;
+}
+
+export interface ImportSourcePlan {
+  source_key: string;
+  role: "vault" | "local" | "github" | string;
+  name: string;
+  mode: SourceMode;
+  git_remote: string | null;
+  git_branch: string | null;
+  location_hint: string;
+  suggested_local_path: string;
+  suggested_path_exists: boolean;
+  skill_count: number;
+  existing_source_id: string | null;
+  existing_source_name: string | null;
+  existing_source_path: string | null;
+  suggested_action: string;
+  note: string;
+}
+
+export interface ImportPlan {
+  file_path: string;
+  schema_version: number;
+  exported_at?: string | null;
+  app_version: string;
+  targets: ImportTargetPlan[];
+  sources: ImportSourcePlan[];
+  local_agents: LocalAgentBrief[];
+  total_installations: number;
+  total_groups: number;
+  warnings: string[];
+}
+
+export interface ManifestReconcilePreview {
+  manifest_path: string;
+  auto_ready: boolean;
+  targets_to_apply: number;
+  targets_skipped: number;
+  targets_need_confirm: number;
+  sources_to_restore: number;
+  sources_reused: number;
+  sources_need_confirm: number;
+  pending_links: number;
+  pending_groups: number;
+  has_pending_changes: boolean;
+  plan: ImportPlan;
+}
+
+export interface ImportTargetDecision {
+  snapshot_id: string;
+  action: string;
+  custom_dir?: string | null;
+  map_target_id?: string | null;
+}
+
+export interface ImportSourceDecision {
+  source_key: string;
+  action: string;
+  target_dir?: string | null;
+}
+
+export interface ExecuteImportRequest {
+  file_path: string;
+  target_decisions: ImportTargetDecision[];
+  source_decisions: ImportSourceDecision[];
+  restore_groups: boolean;
+}
+
+export interface ImportConflictItem {
+  skill_name: string;
+  target_name: string;
+  reason: string;
+}
+
+export interface ImportExecutionReport {
+  sources_restored: number;
+  sources_reused: number;
+  sources_skipped: number;
+  targets_confirmed: number;
+  targets_skipped: number;
+  links_installed: number;
+  links_already_ok: number;
+  links_missing_skill: number;
+  groups_restored: number;
+  conflicts: ImportConflictItem[];
+  errors: string[];
 }

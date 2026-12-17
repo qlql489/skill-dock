@@ -7,8 +7,12 @@ import { paintIcons } from "../icon";
 import { store, tildePath } from "../store";
 import { toast } from "../toast";
 import { ACCENT_PRESETS, applyAccentColor, changeAccent, getAccent } from "../appearance";
-import { getAddDefaultInstallTargets, setAddDefaultInstallTargets, getShowLinkedAgents, setShowLinkedAgents, getVaultPath, setVaultPath } from "../prefs";
+import { getAddDefaultInstallTargets, setAddDefaultInstallTargets, getShowLinkedAgents, setShowLinkedAgents, getVaultPath, migrateVaultPath, getVaultSyncManifest, setVaultSyncManifest, getMarketTargetSourceId, setMarketTargetSourceId, getProxySettingsCache, loadProxySettings, saveProxySettings, detectProxy } from "../prefs";
+import type { DetectedProxy, ProxySettings } from "../types";
 import { openModal } from "../modal";
+import { openGitSyncModal } from "../git-sync-modal";
+import { openExportStateModal, openImportStateModal } from "../migration-modal";
+import { reinstallBuiltinSkill } from "../builtin-skill";
 import {
   UPDATER_ENABLED,
   UPDATER_DISABLED_REASON,
@@ -59,6 +63,15 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
+/** 设置行里的代理状态文案。 */
+function proxyLabel(proxy: ProxySettings | null): string {
+  if (!proxy) return "…";
+  if (!proxy.enabled) return "直连";
+  if (proxy.configured_url) return proxy.configured_url;
+  if (proxy.effective_url) return `自动 · ${proxy.effective_url}`;
+  return proxy.detected_ready ? "自动 · 未检测到本地代理" : "自动 · 检测中…";
+}
+
 function defaultSectionRenderer(context: SettingsSectionContext): void {
   renderGeneralSection(context);
 }
@@ -66,6 +79,31 @@ function defaultSectionRenderer(context: SettingsSectionContext): void {
 function renderGeneralSection({ body }: SettingsSectionContext): void {
   const snap = store.get();
   const githubSources = snap.sources.filter((source) => source.kind === "github").length;
+  const proxy = getProxySettingsCache();
+  // 市场安装仓库的可选项：中央仓库（默认）+ 各本地来源。
+  // 中央仓库本身、旧版市场专用目录（<数据目录>/market）都不重复列出。
+  const normPath = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
+  const vaultLoc = normPath(getVaultPath());
+  const dataLoc = normPath(snap.data_dir);
+  const vaultInsideDataDir = vaultLoc === `${dataLoc}/skills` || vaultLoc.startsWith(`${dataLoc}/`);
+  const legacyMarketLoc = `${dataLoc}/market`;
+  const vaultSource = snap.sources.find(
+    (s) => s.kind === "local" && normPath(s.location) === vaultLoc,
+  );
+  const vaultGitRemote = vaultSource?.git_remote ?? "";
+  const marketRepoOptions = snap.sources
+    .filter(
+      (source) =>
+        source.kind === "local" &&
+        normPath(source.location) !== legacyMarketLoc &&
+        normPath(source.location) !== vaultLoc &&
+        source.name !== "中央仓库",
+    )
+    .map(
+      (source) =>
+        `<option value="${escapeHtml(source.id)}">${escapeHtml(source.name)}（${escapeHtml(tildePath(source.location))}）</option>`,
+    )
+    .join("");
   body.innerHTML = `
     <div class="settings-groups">
       <section class="settings-group" aria-labelledby="settings-appearance-title">
@@ -140,15 +178,49 @@ function renderGeneralSection({ body }: SettingsSectionContext): void {
           </div>
           <span class="settings-group__status"><span class="badge-dot badge-dot--success"></span>本机</span>
         </header>
+        <div class="settings-row" style="align-items:flex-start">
+          <div class="settings-row__copy" style="min-width:280px">
+            <strong>中央仓库</strong>
+            <span>纯 Skill 文件存储目录（与运行状态分离），便于直接绑定 Git 做跨机同步。默认位于 <code>~/SkillDock/skills</code>。</span>
+            ${
+              vaultInsideDataDir
+                ? `<span class="settings-row__result" style="color:var(--warn, #d97706);margin-top:4px;display:block">当前仍位于数据目录内，建议迁移到独立目录 <code>~/SkillDock/skills</code> 以避免状态文件与 Skill 混放。</span>`
+                : ""
+            }
+          </div>
+          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:8px;flex-shrink:0;max-width:460px">
+            <code data-vault-code title="${escapeHtml(getVaultPath())}" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(tildePath(getVaultPath()))}</code>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+              ${
+                vaultInsideDataDir
+                  ? `<button class="btn btn--primary btn--sm" data-quick-migrate-vault style="white-space:nowrap;flex-shrink:0"><span data-icon="folder" data-size="13"></span>迁至独立目录</button>`
+                  : ""
+              }
+              <button class="btn btn--ghost btn--sm" data-vault-git-sync title="${vaultGitRemote ? escapeHtml(`已绑定：${vaultGitRemote}`) : "为中央仓库绑定远端 Git 进行双向同步"}" style="white-space:nowrap;flex-shrink:0"><span data-icon="git" data-size="13"></span>${vaultGitRemote ? "Git 同步" : "绑定 Git"}</button>
+              <button class="btn btn--ghost btn--sm" data-change-vault style="white-space:nowrap;flex-shrink:0"><span data-icon="edit" data-size="13"></span>更改路径</button>
+              <button class="btn btn--ghost btn--sm" data-open-vault style="white-space:nowrap;flex-shrink:0"><span data-icon="folder" data-size="13"></span>打开文件夹</button>
+            </div>
+          </div>
+        </div>
         <div class="settings-row">
           <div class="settings-row__copy">
-            <strong>中央仓库</strong>
-            <span>「纳入管理」默认复制技能的目的地，多个 Agent 通过软链共用这里的技能。只改配置不迁移文件。</span>
+            <strong>随中央仓库同步状态清单</strong>
+            <span>开启后，中央仓库 Git 同步会自动维护不含本机绝对路径的 <code>.skilldock-sync.json</code>（记录来源、Agent 安装关系与组合）。新电脑只需绑定同一个中央仓库 Git 即可一键识别并还原，建议使用私有仓库；普通本地仓不会写入该文件。</span>
           </div>
-          <div class="settings-row__control settings-row__control--path">
-            <code data-vault-code title="${escapeHtml(getVaultPath())}">${escapeHtml(tildePath(getVaultPath()))}</code>
-            <button class="btn btn--ghost" data-change-vault><span data-icon="edit" data-size="14"></span>更改路径</button>
-            <button class="btn btn--ghost" data-open-vault><span data-icon="folder" data-size="14"></span>打开文件夹</button>
+          <button class="switch" data-vault-sync-manifest role="switch" aria-checked="true" title="切换是否随中央仓库 Git 同步状态清单">
+            <span class="switch__thumb"></span>
+          </button>
+        </div>
+        <div class="settings-row">
+          <div class="settings-row__copy">
+            <strong>市场安装仓库</strong>
+            <span>技能市场安装的技能会复制到这个本地仓库，默认中央仓库。切换只影响之后的安装，已装技能留在原处。</span>
+          </div>
+          <div class="settings-row__control">
+            <select class="select" data-market-target style="width:340px;max-width:46vw" title="选择技能市场的默认安装仓库">
+              <option value="">中央仓库（${escapeHtml(tildePath(getVaultPath()))}）</option>
+              ${marketRepoOptions}
+            </select>
           </div>
         </div>
         <div class="settings-row">
@@ -174,12 +246,57 @@ function renderGeneralSection({ body }: SettingsSectionContext): void {
         </div>
         <div class="settings-row">
           <div class="settings-row__copy">
+            <strong>离线状态导出与导入</strong>
+            <span>不使用 Git 同步清单时的离线备份/手动迁移入口。导入时会逐项检测本机 Agent 状态与目录地址后再执行恢复。</span>
+          </div>
+          <div class="settings-row__control" style="display:flex;gap:8px;align-items:center">
+            <button class="btn btn--ghost" data-export-state style="white-space:nowrap;flex-shrink:0"><span data-icon="download" data-size="14"></span>导出状态</button>
+            <button class="btn btn--primary" data-import-state style="white-space:nowrap;flex-shrink:0"><span data-icon="upload" data-size="14"></span>导入状态</button>
+          </div>
+        </div>
+        <div class="settings-row">
+          <div class="settings-row__copy">
             <strong>默认同步方式</strong>
             <span>Agent 目录通过符号链接指向来源 Skill，修改可实时生效。</span>
           </div>
           <div class="settings-segment" aria-label="默认同步方式">
             <span class="settings-segment__item is-active"><span data-icon="link" data-size="14"></span>符号链接</span>
             <span class="settings-segment__item is-disabled" title="当前版本暂不支持文件复制">文件复制</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-group" aria-labelledby="settings-cli-title">
+        <header class="settings-group__head">
+          <div>
+            <h3 id="settings-cli-title">Agent 助手</h3>
+          </div>
+        </header>
+        <div class="settings-row">
+          <div class="settings-row__copy">
+            <strong>让 Agent 帮你操作 SkillDock</strong>
+            <span>把 SkillDock 的操作说明装进中央仓库；装到 Agent 后，它就能帮你查有哪些 skill、装到指定 Agent、卸载、检查状态。启动时自动跟随版本更新；你手动改过说明则不覆盖。</span>
+          </div>
+          <div class="settings-row__control">
+            <button class="btn btn--ghost" data-reinstall-builtin><span data-icon="refresh" data-size="14"></span>重新写入</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-group" aria-labelledby="settings-network-title">
+        <header class="settings-group__head">
+          <div>
+            <h3 id="settings-network-title">网络</h3>
+          </div>
+        </header>
+        <div class="settings-row">
+          <div class="settings-row__copy">
+            <strong>网络代理</strong>
+            <span>技能市场、Git 克隆/更新和应用更新使用这个代理。默认自动探测本机常见代理端口；关闭后市场与 Git 不再注入代理（应用更新沿用系统代理）。</span>
+          </div>
+          <div class="settings-row__control settings-row__control--path">
+            <code data-proxy-code title="${escapeHtml(proxyLabel(proxy))}">${escapeHtml(proxyLabel(proxy))}</code>
+            <button class="btn btn--ghost" data-change-proxy><span data-icon="edit" data-size="14"></span>配置</button>
           </div>
         </div>
       </section>
@@ -230,44 +347,82 @@ function renderGeneralSection({ body }: SettingsSectionContext): void {
     catch (error) { toast(`打开失败：${error}`, "error"); }
   });
 
-  // ---- 中央仓库（纳入管理默认目的地）：查看 / 修改 / 打开 ----
+  // ---- 中央仓库（纳入管理默认目的地）：查看 / 迁移 / 修改 / 打开 ----
   body.querySelector<HTMLButtonElement>("[data-open-vault]")?.addEventListener("click", async () => {
     try { await api.openPath(getVaultPath()); }
     catch (error) { toast(`打开失败：${error}`, "error"); }
   });
-  body.querySelector<HTMLButtonElement>("[data-change-vault]")?.addEventListener("click", () => {
+  body.querySelector<HTMLButtonElement>("[data-vault-git-sync]")?.addEventListener("click", () => {
+    openGitSyncModal("vault", "中央仓库", () => {
+      renderGeneralSection({ section: "general", body, navigate: () => {} });
+    });
+  });
+  body.querySelector<HTMLButtonElement>("[data-export-state]")?.addEventListener("click", () => {
+    openExportStateModal();
+  });
+  body.querySelector<HTMLButtonElement>("[data-import-state]")?.addEventListener("click", () => {
+    void openImportStateModal();
+  });
+
+  const openVaultModal = (initialPath: string, defaultMoveFiles: boolean) => {
     const field = document.createElement("div");
     field.className = "col";
-    field.style.gap = "8px";
+    field.style.gap = "12px";
     field.innerHTML = `
-      <p class="field__hint">纳入管理弹窗的默认目的地。支持 ~ 开头的路径；留空恢复 SkillDock 默认中央仓库。只改配置，不移动已有文件。</p>
-      <input class="input" data-vault-input value="${escapeHtml(tildePath(getVaultPath()))}"
-             placeholder="~/.skill-dock/skills" spellcheck="false" />
+      <p class="field__hint" style="margin:0">中央仓库只存放纯 Skill 文件，与应用状态目录独立。支持 <code>~</code> 开头路径；留空恢复默认路径 <code>~/SkillDock/skills</code>。</p>
+      <div class="row" style="gap:6px">
+        <input class="input" data-vault-input value="${escapeHtml(initialPath)}"
+               placeholder="~/SkillDock/skills" spellcheck="false" style="flex:1" />
+        <button type="button" class="btn btn--ghost" data-pick-vault style="white-space:nowrap;flex-shrink:0"><span data-icon="folder" data-size="14"></span>选择</button>
+      </div>
+      <label class="row" style="gap:8px;align-items:flex-start;cursor:pointer;font-size:var(--fs-sm);color:var(--ink)">
+        <input type="checkbox" data-vault-move ${defaultMoveFiles ? "checked" : ""} style="margin-top:3px" />
+        <span>
+          <strong>同时迁移现有技能并自动更新软链</strong>
+          <div class="field__hint" style="margin:2px 0 0">复制现有技能（含 <code>.git</code>）、自动重连各 Agent 软链，并将旧目录移入废纸篓可恢复。取消勾选则仅更改配置路径。</div>
+        </span>
+      </label>
     `;
+    paintIcons(field);
     const footer = document.createElement("div");
     footer.style.cssText = "display:flex;gap:8px;justify-content:flex-end;width:100%";
     footer.innerHTML = `
       <button class="btn btn--ghost" data-act="cancel">取消</button>
-      <button class="btn btn--primary" data-act="save">保存</button>
+      <button class="btn btn--primary" data-act="save">确定</button>
     `;
-    const modal = openModal({ title: "中央仓库路径", body: field, footer, width: 520 });
+    const modal = openModal({ title: "中央仓库路径", body: field, footer, width: 540 });
     footer.querySelector("[data-act='cancel']")!.addEventListener("click", () => modal.close());
+    field.querySelector<HTMLButtonElement>("[data-pick-vault]")?.addEventListener("click", async () => {
+      try {
+        const picked = await api.pickFolder();
+        if (picked) {
+          const input = field.querySelector<HTMLInputElement>("[data-vault-input]")!;
+          input.value = tildePath(picked);
+        }
+      } catch (error) {
+        toast(`选择目录失败：${error}`, "error");
+      }
+    });
     const save = async (e: Event) => {
       const btn = e.currentTarget as HTMLButtonElement;
       const input = field.querySelector<HTMLInputElement>("[data-vault-input]")!;
+      const moveBox = field.querySelector<HTMLInputElement>("[data-vault-move]")!;
       btn.disabled = true;
       try {
-        // 后端负责展开 ~ / 校验绝对路径，原样透传。
-        await setVaultPath(input.value.trim());
-        const code = body.querySelector<HTMLElement>("[data-vault-code]");
-        if (code) {
-          code.textContent = tildePath(getVaultPath());
-          code.title = getVaultPath();
+        const res = await migrateVaultPath(input.value.trim(), moveBox.checked);
+        await store.refresh();
+        if (moveBox.checked && (res.moved_entries > 0 || res.repointed_links > 0)) {
+          toast(
+            `中央仓库已迁移至 ${tildePath(res.new_path)}（移动 ${res.moved_entries} 项，重连 ${res.repointed_links} 条软链）`,
+            "success",
+          );
+        } else {
+          toast(`中央仓库路径已更新为 ${tildePath(res.new_path)}`, "success");
         }
-        toast("中央仓库路径已更新", "success");
         modal.close();
+        renderGeneralSection({ section: "general", body, navigate: () => {} });
       } catch (error) {
-        toast(`保存失败：${error}`, "error");
+        toast(`操作失败：${error}`, "error");
         btn.disabled = false;
       }
     };
@@ -276,6 +431,181 @@ function renderGeneralSection({ body }: SettingsSectionContext): void {
       if ((e as KeyboardEvent).key === "Enter") save(e);
     });
     setTimeout(() => field.querySelector<HTMLInputElement>("[data-vault-input]")?.focus(), 50);
+  };
+
+  body.querySelector<HTMLButtonElement>("[data-quick-migrate-vault]")?.addEventListener("click", () => {
+    openVaultModal("~/SkillDock/skills", true);
+  });
+  body.querySelector<HTMLButtonElement>("[data-change-vault]")?.addEventListener("click", () => {
+    openVaultModal(tildePath(getVaultPath()), true);
+  });
+
+  // ---- 市场安装仓库：默认中央仓库，可切到任一本地来源 ----
+  const marketSelect = body.querySelector<HTMLSelectElement>("[data-market-target]");
+  if (marketSelect) {
+    const currentId = getMarketTargetSourceId();
+    if (currentId && !Array.from(marketSelect.options).some((o) => o.value === currentId)) {
+      const stale = document.createElement("option");
+      stale.value = currentId;
+      stale.textContent = "所选仓库已不存在（请重新选择）";
+      marketSelect.append(stale);
+    }
+    marketSelect.value = currentId;
+    marketSelect.addEventListener("change", async () => {
+      const prev = getMarketTargetSourceId();
+      marketSelect.disabled = true;
+      try {
+        await setMarketTargetSourceId(marketSelect.value);
+        toast(
+          marketSelect.value
+            ? "市场安装仓库已切换，之后的安装会进入所选仓库"
+            : "市场安装仓库已恢复为中央仓库",
+          "success",
+        );
+      } catch (error) {
+        marketSelect.value = prev;
+        toast(`保存失败：${error}`, "error");
+      } finally {
+        marketSelect.disabled = false;
+      }
+    });
+  }
+
+  // ---- 网络代理：默认自动探测本地常见端口，也可手动指定 ----
+  const updateProxyRow = (next: ProxySettings): void => {
+    const code = body.querySelector<HTMLElement>("[data-proxy-code]");
+    if (!code) return;
+    const label = proxyLabel(next);
+    code.textContent = label;
+    code.title = next.effective_url || label;
+  };
+  if (!proxy) {
+    void loadProxySettings().then((next) => {
+      if (next) updateProxyRow(next);
+    });
+  }
+
+  const openProxyModal = async (): Promise<void> => {
+    const info = getProxySettingsCache() ?? (await loadProxySettings());
+    if (!info) {
+      toast("读取代理设置失败", "error");
+      return;
+    }
+    let enabled = info.enabled;
+
+    const field = document.createElement("div");
+    field.className = "col";
+    field.style.gap = "12px";
+    field.innerHTML = `
+      <div class="row" style="justify-content:space-between;align-items:center;gap:12px">
+        <div class="col" style="gap:2px;flex:1">
+          <strong style="font-size:var(--fs-sm);color:var(--ink)">启用代理</strong>
+          <span class="field__hint" style="margin:0">关闭后市场与 Git 请求直连；应用更新沿用它自己的系统代理。</span>
+        </div>
+        <button class="switch" data-proxy-enabled role="switch" aria-checked="true" title="切换网络代理">
+          <span class="switch__thumb"></span>
+        </button>
+      </div>
+      <div class="col" style="gap:6px">
+        <span class="field__hint" style="margin:0">代理地址（留空 = 自动使用下面检测到的代理）</span>
+        <input class="input" data-proxy-input value="${escapeHtml(info.configured_url)}"
+               placeholder="${escapeHtml(info.detected[0]?.url ?? "http://127.0.0.1:7890")}" spellcheck="false" />
+      </div>
+      <div class="col" style="gap:6px">
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <span class="field__hint" style="margin:0">本机检测到的代理</span>
+          <button class="btn btn--ghost btn--sm" data-proxy-redetect><span data-icon="refresh" data-size="12"></span>重新检测</button>
+        </div>
+        <div class="row" style="gap:6px;flex-wrap:wrap" data-proxy-detected></div>
+      </div>
+      <p class="field__hint" style="margin:0">
+        支持 http://、https://、socks5://；不写协议默认 http。SOCKS 仅用于市场与 Git，应用更新需要 HTTP(S) 代理。
+      </p>
+    `;
+
+    const input = field.querySelector<HTMLInputElement>("[data-proxy-input]")!;
+    const switchBtn = field.querySelector<HTMLButtonElement>("[data-proxy-enabled]")!;
+    const detectedHost = field.querySelector<HTMLElement>("[data-proxy-detected]")!;
+    const redetectBtn = field.querySelector<HTMLButtonElement>("[data-proxy-redetect]")!;
+
+    const paintSwitch = (): void => {
+      switchBtn.classList.toggle("is-on", enabled);
+      switchBtn.setAttribute("aria-checked", String(enabled));
+      input.disabled = !enabled;
+    };
+    paintSwitch();
+    switchBtn.addEventListener("click", () => {
+      enabled = !enabled;
+      paintSwitch();
+    });
+
+    const paintDetected = (detected: DetectedProxy[]): void => {
+      if (detected.length === 0) {
+        detectedHost.innerHTML = `<span class="field__hint" style="margin:0">未检测到常见本地代理端口；可以直接填写上面的地址。</span>`;
+        return;
+      }
+      detectedHost.innerHTML = detected
+        .map(
+          (p) =>
+            `<button class="btn btn--ghost btn--sm" data-proxy-pick="${escapeHtml(p.url)}" title="${escapeHtml(p.kind === "http" ? "HTTP 代理" : "SOCKS5 代理")}">${escapeHtml(p.url)}</button>`,
+        )
+        .join("");
+      detectedHost.querySelectorAll<HTMLButtonElement>("[data-proxy-pick]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          input.value = btn.dataset.proxyPick ?? "";
+          enabled = true;
+          paintSwitch();
+        });
+      });
+    };
+    paintDetected(info.detected);
+
+    redetectBtn.addEventListener("click", async () => {
+      redetectBtn.disabled = true;
+      const prev = redetectBtn.innerHTML;
+      redetectBtn.textContent = "检测中…";
+      try {
+        const next = await detectProxy();
+        input.placeholder = next.detected[0]?.url ?? "http://127.0.0.1:7890";
+        paintDetected(next.detected);
+        updateProxyRow(next);
+      } catch (error) {
+        toast(`检测失败：${error}`, "error");
+      } finally {
+        redetectBtn.disabled = false;
+        redetectBtn.innerHTML = prev;
+        paintIcons(redetectBtn);
+      }
+    });
+
+    const footer = document.createElement("div");
+    footer.style.cssText = "display:flex;gap:8px;justify-content:flex-end;width:100%";
+    footer.innerHTML = `
+      <button class="btn btn--ghost" data-act="cancel">取消</button>
+      <button class="btn btn--primary" data-act="save">保存</button>
+    `;
+    const modal = openModal({ title: "网络代理", body: field, footer, width: 560 });
+    footer.querySelector("[data-act='cancel']")!.addEventListener("click", () => modal.close());
+
+    const saveBtn = footer.querySelector<HTMLButtonElement>("[data-act='save']")!;
+    saveBtn.addEventListener("click", async () => {
+      saveBtn.disabled = true;
+      try {
+        const next = await saveProxySettings(enabled, input.value.trim());
+        updateProxyRow(next);
+        toast(enabled ? "网络代理已更新" : "网络代理已关闭，之后直连", "success");
+        modal.close();
+        // 更新检查的句柄可能带着旧代理，静默重查一次让新设置生效。
+        void checkForAppUpdate({ silent: true });
+      } catch (error) {
+        toast(`保存失败：${error}`, "error");
+        saveBtn.disabled = false;
+      }
+    });
+  };
+
+  body.querySelector<HTMLButtonElement>("[data-change-proxy]")?.addEventListener("click", () => {
+    void openProxyModal();
   });
 
   // ---- 添加来源：默认勾选上次安装的 Agents ----
@@ -299,6 +629,27 @@ function renderGeneralSection({ body }: SettingsSectionContext): void {
   }
 
   // ---- Agents 列表：已关联 Agent 是否单列显示 ----
+  const vaultManifestSwitch = body.querySelector<HTMLButtonElement>("[data-vault-sync-manifest]");
+  if (vaultManifestSwitch) {
+    const paintVaultManifest = () => {
+      const on = getVaultSyncManifest();
+      vaultManifestSwitch.classList.toggle("is-on", on);
+      vaultManifestSwitch.setAttribute("aria-checked", String(on));
+      vaultManifestSwitch.title = on
+        ? "已开启：中央仓库同步会自动携带 .skilldock-sync.json 清单"
+        : "已关闭：中央仓库仅同步纯 Skill 文件，不写入 .skilldock-sync.json";
+    };
+    paintVaultManifest();
+    vaultManifestSwitch.addEventListener("click", async () => {
+      try {
+        await setVaultSyncManifest(!getVaultSyncManifest());
+      } catch (error) {
+        toast(`保存失败：${error}`, "error");
+      }
+      paintVaultManifest();
+    });
+  }
+
   const showLinkedSwitch = body.querySelector<HTMLButtonElement>("[data-show-linked]");
   if (showLinkedSwitch) {
     const paintSwitch = () => {
@@ -317,6 +668,16 @@ function renderGeneralSection({ body }: SettingsSectionContext): void {
       paintSwitch();
     });
   }
+
+  body.querySelector<HTMLButtonElement>("[data-reinstall-builtin]")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget as HTMLButtonElement;
+    button.disabled = true;
+    try {
+      await reinstallBuiltinSkill();
+    } finally {
+      button.disabled = false;
+    }
+  });
 
   // ---- 主题色 ----
   const syncAccentVisual = () => {

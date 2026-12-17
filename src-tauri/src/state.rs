@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -78,11 +78,26 @@ pub struct Source {
     pub mode: SourceMode,
     /// Target agent ids to auto-sync this source's skills into. When non-empty,
     /// a filesystem watcher monitors the source folder (local sources only);
-    /// after each scan completes, all of the source's skills are symlinked
-    /// into these targets. Empty = no auto-sync (legacy behavior).
+    /// each scan installs only skills that are not installed yet (see
+    /// `auto_synced`). Empty = no auto-sync (legacy behavior).
     /// `#[serde(default)]` keeps old state.json files loading as empty.
     #[serde(default)]
     pub auto_sync_targets: Vec<String>,
+    /// Incremental auto-sync watermark: target id → skill ids already handled.
+    /// A scan installs a skill only when it is neither in the installation
+    /// ledger for that target nor listed here. This keeps previously installed
+    /// skills strictly untouched — no re-linking, no stale-link repair — and
+    /// stops a manual uninstall from being silently undone by the next scan.
+    /// `#[serde(default)]` keeps old state.json files loading as empty.
+    #[serde(default)]
+    pub auto_synced: BTreeMap<String, Vec<String>>,
+    /// 本地仓库（含中央仓库）绑定的同步 Git 远端地址（HTTPS / SSH）。
+    /// 仅对 Local 来源有意义；为空时若目录自带 `.git/origin`，状态探测会自动识别并回填。
+    #[serde(default)]
+    pub git_remote: Option<String>,
+    /// 本地仓库（含中央仓库）绑定的同步分支（默认探测当前分支或 main）。
+    #[serde(default)]
+    pub git_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,10 +243,35 @@ pub struct UiPrefs {
     /// 默认位于应用数据目录的 `skills` 子目录。写入时由后端展开 `~` 并存绝对路径。
     #[serde(default)]
     pub vault_path: String,
+    /// 技能市场安装目标：本地来源 id。空串 = 中央仓库（默认）。
+    /// 只存 id，路径在安装时从来源解析；来源被删除时报错而不是静默换目录。
+    #[serde(default)]
+    pub market_target_source_id: String,
+    /// 网络代理开关。默认开启；未填自定义地址时自动探测本机常见代理端口。
+    #[serde(default = "default_true")]
+    pub proxy_enabled: bool,
+    /// 自定义代理地址（http(s)://host:port / socks5://host:port）。
+    /// 空串 = 自动探测本地常见端口。
+    #[serde(default)]
+    pub proxy_url: String,
     /// Agents 页是否把关联到共享目录节点的 Agent 单列展示。默认 true =
     /// 升级后观感不变；false = 关联子项折叠进节点的关联列表。
     #[serde(default = "default_true")]
     pub show_linked_agents: bool,
+    /// 首启「安装 skilldock 内置 skill」提示是否已展示过（点「稍后」也算）。
+    /// 默认 false：老用户升级后也会看到一次，因为老库里本来就没有这个 skill。
+    #[serde(default)]
+    pub skilldock_skill_prompted: bool,
+    /// 中央仓库 Git 同步时是否一并写入/读取可移植逻辑状态清单（`.skilldock-sync.json`）。
+    /// `None` 视为开启（true），保证新装与老配置升级均默认开启。仅作用于中央仓库。
+    #[serde(default)]
+    pub vault_sync_manifest: Option<bool>,
+}
+
+impl UiPrefs {
+    pub fn vault_sync_manifest_enabled(&self) -> bool {
+        self.vault_sync_manifest.unwrap_or(true)
+    }
 }
 
 fn default_true() -> bool {
@@ -277,6 +317,7 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub state_path: PathBuf,
     pub inner: RwLock<PersistedState>,
+    pub(crate) save_lock: Mutex<()>,
 }
 
 impl AppState {
@@ -288,7 +329,20 @@ impl AppState {
             match serde_json::from_slice::<PersistedState>(&bytes) {
                 Ok(s) => s,
                 Err(e) => {
-                    log::error!("failed to parse state.json: {e}, starting fresh");
+                    let backup = data_dir.join(format!(
+                        "state.json.corrupt-{}.bak",
+                        Utc::now().format("%Y%m%d%H%M%S")
+                    ));
+                    match std::fs::write(&backup, &bytes) {
+                        Ok(()) => log::error!(
+                            "failed to parse state.json: {e}, backed up corrupted file to {} and starting fresh",
+                            backup.display()
+                        ),
+                        Err(be) => log::error!(
+                            "failed to parse state.json: {e} (and failed to write backup {}: {be}), starting fresh",
+                            backup.display()
+                        ),
+                    }
                     PersistedState::current()
                 }
             }
@@ -354,6 +408,18 @@ impl AppState {
         }
 
         // ---- 共享目录节点（agents-shared）迁移 ----
+        // 自愈第一步：节点 id 是保留字，早期版本的构建曾把它当普通目标
+        // 写进过 state.json（is_shared_dir=false）。那之后下面的 has_node
+        // 判定永远不成立，迁移与默认关联全被跳过 —— 节点退化成一行没有
+        // 「支持 N 个 Agent」胶囊的普通 Agent，且没有任何 Agent 关联它。
+        // 这里按保留 id 把节点身份补回来，后面的迁移才会真的跑。
+        for t in inner.targets.iter_mut() {
+            if t.id == "agents-shared" && !t.is_shared_dir {
+                t.is_shared_dir = true;
+                log::info!("state: 'agents-shared' lost its shared-dir flag, restored it");
+            }
+        }
+
         // `~/.agents/skills` 从「codex 独占」升级为共享目录节点：安装位归
         // 节点，已知兼容该目录的 Agent 默认关联到它。三步都幂等：
         // 1) 独占目录改挂：非节点目标的 skills_dir 落在共享目录上的（历史
@@ -474,10 +540,32 @@ impl AppState {
             }
         }
 
+        // ---- 中央仓库路径分离兼容迁移 ----
+        // 新默认中央仓库已独立到 ~/SkillDock/skills；老用户升级前若一直使用
+        // <data_dir>/skills（ui.vault_path 为空且旧目录或旧来源已存在），
+        // 显式锁定到旧路径避免升级后突然断链，后续由用户在设置页一键迁出。
+        if state_path.exists()
+            && inner.ui.vault_path.trim().is_empty()
+            && crate::paths::is_standard_data_dir(&data_dir)
+        {
+            let legacy_vault = data_dir.join("skills");
+            let legacy_registered = inner.sources.iter().any(|s| {
+                s.kind == SourceKind::Local && PathBuf::from(&s.location) == legacy_vault
+            });
+            if legacy_vault.is_dir() || legacy_registered {
+                inner.ui.vault_path = legacy_vault.to_string_lossy().to_string();
+                log::info!(
+                    "state: preserved legacy central vault path {} (new default is ~/SkillDock/skills)",
+                    legacy_vault.display()
+                );
+            }
+        }
+
         Ok(Self {
             data_dir,
             state_path,
             inner: RwLock::new(inner),
+            save_lock: Mutex::new(()),
         })
     }
 
@@ -485,17 +573,36 @@ impl AppState {
         self.inner.read().clone()
     }
 
-    /// Persist current state to disk. Atomically writes to a temp file then
-    /// renames. **Do not call this while holding a write lock** — the lock is
-    /// non-reentrant and this method acquires a read lock via `snapshot()`,
-    /// which will deadlock. Release any `state.inner.write()` guard first.
+    /// Persist current state to disk. Serialized by `save_lock` so concurrent
+    /// callers never race on temp files or overwrite a newer snapshot with an
+    /// older one. Atomically writes + fsyncs to a unique temp file then renames.
+    /// **Do not call this while holding `self.inner.write()`** — the lock is
+    /// non-reentrant and `snapshot()` acquires a read lock, which will deadlock.
     pub fn save(&self) -> Result<()> {
+        use std::io::Write;
+        let _guard = self.save_lock.lock();
         let snap = self.snapshot();
         let bytes = serde_json::to_vec_pretty(&snap)?;
-        // Write to a temp file then rename for atomicity.
-        let tmp = self.state_path.with_extension("json.tmp");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &self.state_path)?;
+        if let Some(parent) = self.state_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = self
+            .state_path
+            .with_extension(format!("json.{}.tmp", Uuid::new_v4()));
+        let write_res = (|| -> Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &self.state_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 }
@@ -809,6 +916,56 @@ mod tests {
     }
 
     #[test]
+    fn load_restores_shared_node_when_the_flag_was_lost() {
+        let root = unique_test_dir();
+        let home = dirs::home_dir().expect("test home directory");
+        let shared_dir = home.join(".agents/skills/");
+
+        // 早期版本的构建把节点当普通目标写进过 state.json：id 在、名字是
+        // 最终的「通用skills目录」，但 is_shared_dir=false —— 迁移判定于是
+        // 永远不成立，节点退化成一个没有「支持 N 个 Agent」胶囊的普通
+        // Agent，谁也没关联它。
+        let mut persisted = PersistedState::current();
+        let mk = |id: &str, dir: std::path::PathBuf| AgentTarget {
+            id: id.into(),
+            name: id.into(),
+            skills_dir: dir,
+            extra_dirs: Vec::new(),
+            enabled: true,
+            description: String::new(),
+            tag: None,
+            detected: true,
+            user_touched: false,
+            is_shared_dir: false,
+            linked_to: None,
+            link_touched: false,
+        };
+        let mut node = mk("agents-shared", shared_dir.clone());
+        node.name = "通用skills目录".into();
+        persisted.targets.push(node);
+        persisted.targets.push(mk("codex", shared_dir.clone()));
+        persisted.targets.push(mk("cursor", home.join(".cursor/skills/")));
+        fs::write(root.join("state.json"), serde_json::to_vec(&persisted).unwrap()).unwrap();
+
+        let snap = AppState::load(root.clone()).unwrap().snapshot();
+
+        // 节点身份被补回来（胶囊重新出现的前提），且全库只有一个节点。
+        let node = snap.targets.iter().find(|t| t.id == "agents-shared").unwrap();
+        assert!(node.is_shared_dir);
+        assert_eq!(snap.targets.iter().filter(|t| t.is_shared_dir).count(), 1);
+        assert_eq!(snap.targets[0].id, "agents-shared");
+
+        // 迁移跟着跑完：codex 回到自己的目录并关联节点；cursor 默认关联。
+        let codex = snap.targets.iter().find(|t| t.id == "codex").unwrap();
+        assert_eq!(codex.skills_dir, home.join(".codex/skills"));
+        assert_eq!(codex.linked_to.as_deref(), Some("agents-shared"));
+        let cursor = snap.targets.iter().find(|t| t.id == "cursor").unwrap();
+        assert_eq!(cursor.linked_to.as_deref(), Some("agents-shared"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn default_targets_contain_shared_node_and_mimo() {
         let home = dirs::home_dir().expect("test home directory");
         let node = default_targets()
@@ -854,5 +1011,56 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn load_backs_up_corrupted_state_json_before_falling_back() {
+        let root = unique_test_dir();
+        let state_path = root.join("state.json");
+        let bad = b"{not valid json!!!";
+        fs::write(&state_path, bad).unwrap();
+
+        let state = AppState::load(root.clone()).expect("corrupted state should recover");
+        assert!(state.snapshot().sources.is_empty());
+
+        let backups: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("state.json.corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "should create one backup of corrupted state.json");
+        assert_eq!(fs::read(backups[0].path()).unwrap(), bad);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_saves_produce_valid_json_without_leaving_temp_files() {
+        let root = unique_test_dir();
+        let state = std::sync::Arc::new(AppState::load(root.clone()).unwrap());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let st = state.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..5 {
+                    st.save().unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let raw = fs::read(root.join("state.json")).unwrap();
+        let parsed: PersistedState = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed.schema_version, 1);
+
+        let leftover_tmp: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "should not leave .tmp files behind");
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

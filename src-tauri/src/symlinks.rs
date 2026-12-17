@@ -56,7 +56,7 @@ pub fn classify(path: &Path) -> Occupant {
 /// True when `a` and `b` refer to the same directory. Lexical compare first,
 /// then canonicalized compare for paths that both resolve (case-insensitive
 /// filesystems, `..` segments, etc.).
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub fn same_dir(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -525,7 +525,7 @@ pub fn drop_statuses(state: &mut PersistedState, statuses: &[&str]) -> usize {
 /// What we name the symlink inside the target dir. Prefer the
 /// skill's display name (from frontmatter) but ensure it's filesystem-safe
 /// and unique enough.
-fn skill_name_for_link(skill: &Skill) -> String {
+pub(crate) fn skill_name_for_link(skill: &Skill) -> String {
     let mut s = skill
         .name
         .chars()
@@ -546,6 +546,94 @@ fn skill_name_for_link(skill: &Skill) -> String {
 /// would land without installing it (preview/classification).
 pub fn link_name_for(skill: &Skill) -> String {
     skill_name_for_link(skill)
+}
+
+// ---------------------------------------------------------------------------
+// 跨 Agent 复制安装：预检分类 + 冲突替换的备份改名
+// ---------------------------------------------------------------------------
+
+/// One (skill, target-slot) preflight verdict. Shared by `plan_agent_copy`
+/// and `copy_agent_skills` so the plan the user approves and the execution
+/// re-check use a single source of truth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotVerdict {
+    /// Nothing at the slot — plain install.
+    Clear,
+    /// Our link already points at this skill — idempotent no-op (跳过).
+    AlreadyInstalled,
+    /// Our ledger owns the slot but the link is stale/repointed — repair is
+    /// always allowed (ownership trumps policy), no user decision needed.
+    Repair,
+    /// Someone else's symlink occupies the slot. Replace = unlink + relink
+    /// (the link itself is never user data).
+    ForeignSymlink,
+    /// A real directory/file occupies the slot. Replace = rename to
+    /// `<name>.bak-<ts>` first (never delete), then link.
+    RealOccupant { is_dir: bool },
+}
+
+/// Classify the slot a skill would occupy under `effective_target_id`,
+/// WITHOUT touching the filesystem beyond stat/read_link. Returns the verdict
+/// plus the slot path (for conflict reporting / backup renames).
+pub fn slot_verdict(
+    state: &PersistedState,
+    skill: &Skill,
+    effective_target_id: &str,
+) -> (SlotVerdict, PathBuf) {
+    let link_path = state
+        .targets
+        .iter()
+        .find(|t| t.id == effective_target_id)
+        .map(|t| t.skills_dir.join(link_name_for(skill)))
+        .unwrap_or_else(|| PathBuf::from(link_name_for(skill)));
+
+    // 与 install() 同口径：台账为本 (skill, target) 记过账 = 名字是我们起的。
+    let owned_record = state
+        .installations
+        .iter()
+        .any(|i| i.skill_id == skill.id && i.target_id == effective_target_id);
+
+    let verdict = match classify(&link_path) {
+        Occupant::Absent => SlotVerdict::Clear,
+        Occupant::Symlink(cur) => {
+            let points_here = cur
+                .as_deref()
+                .map(|c| same_dir(c, &skill.absolute_path))
+                .unwrap_or(false);
+            if points_here {
+                SlotVerdict::AlreadyInstalled
+            } else if owned_record {
+                SlotVerdict::Repair
+            } else {
+                SlotVerdict::ForeignSymlink
+            }
+        }
+        Occupant::RealDir => SlotVerdict::RealOccupant { is_dir: true },
+        Occupant::RealFile => SlotVerdict::RealOccupant { is_dir: false },
+    };
+    (verdict, link_path)
+}
+
+/// Rename an existing real dir/file at `path` to `<name>.bak-<ts>` (adding
+/// `-2`, `-3`… on name collisions) before an approved replace. Never deletes:
+/// user content survives under the backup name, visible in place. Returns the
+/// backup path for reporting.
+pub fn rename_to_backup(path: &Path) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .context("no file name to back up")?;
+    let parent = path.parent().context("no parent dir")?.to_path_buf();
+    let ts = Utc::now().format("%Y%m%d-%H%M%S");
+    let mut candidate = parent.join(format!("{name}.bak-{ts}"));
+    let mut n = 2;
+    while candidate.symlink_metadata().is_ok() {
+        candidate = parent.join(format!("{name}.bak-{ts}-{n}"));
+        n += 1;
+    }
+    std::fs::rename(path, &candidate)
+        .with_context(|| format!("rename {} -> {}", path.display(), candidate.display()))?;
+    Ok(candidate)
 }
 
 #[cfg(test)]
@@ -983,6 +1071,81 @@ mod tests {
             .to_string();
         assert!(err.contains("中央仓库"), "应报中央仓库冲突：{err}");
         assert!(st.installations.is_empty(), "失败时不得留下安装记录");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slot_verdict_matches_install_semantics() {
+        let root = tmpdir("slotverdict");
+        let target_dir = root.join("target");
+        let other = root.join("other");
+        let mine = root.join("mine");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&mine).unwrap();
+
+        let skill = make_skill(&mine);
+        let mut st = make_state(&target_dir, &[skill.clone()]);
+
+        // 空 slot → Clear。
+        let (v, _) = slot_verdict(&st, &skill, "t1");
+        assert_eq!(v, SlotVerdict::Clear);
+
+        // 自有记录 + 链接指向本尊 → AlreadyInstalled。
+        std::os::unix::fs::symlink(&mine, target_dir.join("mine")).unwrap();
+        st.installations.push(Installation {
+            skill_id: skill.id.clone(),
+            target_id: "t1".into(),
+            link_path: target_dir.join("mine"),
+            installed_at: Utc::now(),
+            status: "ok".into(),
+        });
+        let (v, _) = slot_verdict(&st, &skill, "t1");
+        assert_eq!(v, SlotVerdict::AlreadyInstalled);
+
+        // 自有记录 + 链接指向别处 → Repair。
+        std::fs::remove_file(target_dir.join("mine")).unwrap();
+        std::os::unix::fs::symlink(&other, target_dir.join("mine")).unwrap();
+        let (v, _) = slot_verdict(&st, &skill, "t1");
+        assert_eq!(v, SlotVerdict::Repair);
+
+        // 无记录 + 异链 → ForeignSymlink。
+        st.installations.clear();
+        let (v, _) = slot_verdict(&st, &skill, "t1");
+        assert_eq!(v, SlotVerdict::ForeignSymlink);
+
+        // 真目录占位 → RealOccupant（is_dir）。
+        std::fs::remove_file(target_dir.join("mine")).unwrap();
+        std::fs::create_dir_all(target_dir.join("mine")).unwrap();
+        let (v, _) = slot_verdict(&st, &skill, "t1");
+        assert_eq!(v, SlotVerdict::RealOccupant { is_dir: true });
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_to_backup_preserves_content_and_dodges_collisions() {
+        let root = tmpdir("backup");
+        let dir = root.join("d");
+        let skill_dir = dir.join("myskill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("precious.txt"), "keep me").unwrap();
+
+        let p = dir.join("myskill");
+        let bk1 = rename_to_backup(&p).unwrap();
+        assert!(bk1.file_name().unwrap().to_string_lossy().starts_with("myskill.bak-"));
+        assert!(!p.exists(), "原名让位");
+        assert_eq!(
+            std::fs::read_to_string(bk1.join("precious.txt")).unwrap(),
+            "keep me"
+        );
+
+        // 同一秒内第二次改名要避开重名（-2 后缀）。
+        std::fs::create_dir_all(&p).unwrap();
+        let bk2 = rename_to_backup(&p).unwrap();
+        assert!(bk2 != bk1, "备份路径必须唯一：{bk1:?} vs {bk2:?}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

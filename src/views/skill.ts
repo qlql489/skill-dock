@@ -15,11 +15,15 @@ import { api } from "../api";
 import { store, sourceById, tildePath, formatBytes, formatRelative } from "../store";
 import { paintIcons } from "../icon";
 import { toast } from "../toast";
-import { openModal } from "../modal";
+import { openModal, isModalOpen } from "../modal";
 import { ask } from "@tauri-apps/plugin-dialog";
-import { escapeHtml, marked } from "./library";
+import { escapeHtml } from "./library";
+import { bindSafeMarkdownLinks, renderSafeMarkdown } from "../markdown";
+import { preserveScroll } from "../dom";
+import { setRouteLeaveGuard } from "../nav-guard";
 import { agentIconMarkup, paintAgentIcons } from "../agent-icons";
 import { installationTargets } from "../targets-links";
+import { canMigrateSkill, openMigrateSkillModal } from "../adopt-modal";
 import type { FileTreeNode, LocalSkillMeta, PreviewCell, SkillTargetDiff } from "../types";
 
 /** 返回目标：从哪个页面进入详情，返回时就回哪个页面（SPA 内记忆）。 */
@@ -102,9 +106,11 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
     </div>
     <div style="flex:1"></div>
     <button class="btn btn--ghost btn--sm" data-action="reveal"><span data-icon="external" data-size="13"></span>访达</button>
+    ${managed && canMigrateSkill(skillRef) ? `<button class="btn btn--ghost btn--sm" data-action="migrate" title="迁移到其他本地仓库（同步改指关联软链）"><span data-icon="migrate" data-size="13"></span>迁移</button>` : ""}
     ${managed ? `<button class="btn btn--danger btn--ghost btn--sm" data-action="delete"><span data-icon="delete" data-size="13"></span>删除</button>` : ""}
   `;
-  head.querySelector("[data-back]")!.addEventListener("click", () => {
+  head.querySelector("[data-back]")!.addEventListener("click", async () => {
+    if (!(await confirmDiscardIfDirty())) return;
     if (backHash) {
       const target = backHash;
       backHash = null;
@@ -114,6 +120,12 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
     }
   });
   head.querySelector("[data-action='reveal']")!.addEventListener("click", () => api.revealInFinder(basePath));
+  head.querySelector("[data-action='migrate']")?.addEventListener("click", async () => {
+    if (!(await confirmDiscardIfDirty())) return;
+    openMigrateSkillModal(skillRef, (r) => {
+      location.hash = `#/skill/${encodeURIComponent(r.new_skill_id)}`;
+    });
+  });
   head.querySelector("[data-action='delete']")?.addEventListener("click", async () => {
     const snap = store.get();
     const linkCount = snap.installations.filter((i) => i.skill_id === skillRef.id && (i.status === "ok" || i.status === "")).length;
@@ -150,6 +162,9 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
   // preview_cells 返回后带冲突标记重画一遍。
   let cellsByTarget = new Map<string, PreviewCell>();
   let cellsToken = 0;
+  let disposed = false;
+  let treeSeq = 0;
+  let fileSeq = 0;
 
   async function refreshCells() {
     if (!managed) return;
@@ -159,7 +174,7 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
       if (!snap.skills.some((s) => s.id === skillRef.id)) return;
       const targets = installationTargets(snap);
       const cells = await api.previewCells([skillRef.id], targets.map((t) => t.id));
-      if (token !== cellsToken) return;
+      if (disposed || token !== cellsToken) return;
       cellsByTarget = new Map(cells.map((c) => [c.target_id, c]));
       paintInfo();
     } catch {
@@ -178,6 +193,13 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
   let localMeta: LocalSkillMeta | null = null;
 
   function paintInfo() {
+    if (disposed) return;
+    preserveScroll(mount, () => {
+      paintInfoInner();
+    });
+  }
+
+  function paintInfoInner() {
     if (!managed) {
       paintLocalInfo();
       return;
@@ -456,11 +478,40 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
   let currentFile = "SKILL.md";
   let viewerMode: "render" | "source" | "edit" = "render";
   let originalContent = "";
+  let isDirty = false;
+  let isSaving = false;
+  let activeSaveHandler: (() => Promise<void>) | null = null;
+
+  function syncLeaveGuard() {
+    setRouteLeaveGuard(viewerMode === "edit" && isDirty ? confirmDiscardIfDirty : null);
+  }
+
+  async function confirmDiscardIfDirty(): Promise<boolean> {
+    if (viewerMode !== "edit" || !isDirty) return true;
+    let ok = false;
+    try {
+      ok = await ask("当前修改尚未保存，确定放弃吗？", {
+        title: "未保存的修改",
+        kind: "warning",
+        okLabel: "放弃修改",
+        cancelLabel: "继续编辑",
+      });
+    } catch {
+      ok = window.confirm("当前修改尚未保存，确定放弃吗？");
+    }
+    if (ok) {
+      isDirty = false;
+      syncLeaveGuard();
+    }
+    return ok;
+  }
 
   async function loadTree() {
+    const seq = ++treeSeq;
     treeCol.innerHTML = `<div class="skpage__tree-loading">加载文件树…</div>`;
     try {
       const nodes = await api.readSkillTree(basePath);
+      if (disposed || seq !== treeSeq) return;
       treeCol.innerHTML = "";
       const title = document.createElement("div");
       title.className = "skpage__tree-title";
@@ -474,6 +525,7 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
       expandedDirs.clear();
       paintTree();
     } catch (e) {
+      if (disposed || seq !== treeSeq) return;
       treeCol.innerHTML = `<div class="skpage__tree-loading">加载失败：${escapeHtml(String(e))}</div>`;
     }
   }
@@ -521,7 +573,9 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
           <span class="icon" data-icon="file" data-size="12"></span>
           <span class="sktree-row__name">${escapeHtml(n.name)}</span>
         `;
-        row.addEventListener("click", () => {
+        row.addEventListener("click", async () => {
+          if (n.path === currentFile) return;
+          if (!(await confirmDiscardIfDirty())) return;
           currentFile = n.path;
           viewerMode = /\.(md|markdown)$/i.test(n.path) ? "render" : "source";
           loadFile();
@@ -534,20 +588,28 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
   }
 
   async function loadFile() {
+    const seq = ++fileSeq;
     if (viewerMode !== "edit") {
       viewerCol.innerHTML = `<div class="skpage__viewer-loading">载入 ${escapeHtml(currentFile)} …</div>`;
     }
     try {
       const content = await api.readSkillFile(basePath, currentFile);
+      if (disposed || seq !== fileSeq) return;
       originalContent = content;
+      isDirty = false;
+      syncLeaveGuard();
       paintViewer(content);
     } catch (e) {
+      if (disposed || seq !== fileSeq) return;
       viewerCol.innerHTML = `<div class="skpage__viewer-loading">载入失败：${escapeHtml(String(e))}</div>`;
     }
   }
 
   function paintViewer(content: string) {
     viewerCol.innerHTML = "";
+    activeSaveHandler = null;
+    // 编辑态标记仅改编辑器的填充方式（flex:1），文件区高度规则与浏览态一致（见 styles.css）。
+    viewerCol.classList.toggle("skpage__viewer--edit", viewerMode === "edit");
     const isMd = /\.(md|markdown)$/i.test(currentFile);
     const isSkillMd = currentFile === "SKILL.md";
 
@@ -555,6 +617,7 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
     bar.className = "skpage__viewer-bar";
     bar.innerHTML = `
       <span class="skpage__viewer-path" title="${escapeHtml(currentFile)}">${escapeHtml(currentFile)}</span>
+      ${viewerMode === "edit" ? `<span class="skpage__dirty" data-dirty ${isDirty ? "" : "hidden"}>• 未保存</span>` : ""}
       <span style="flex:1"></span>
       ${isMd && viewerMode !== "edit" ? `<button class="btn btn--ghost btn--sm" data-act="mode">${viewerMode === "render" ? "源码" : "渲染"}</button>` : ""}
       ${managed && isSkillMd && viewerMode !== "edit" ? `<button class="btn btn--ghost btn--sm" data-act="edit"><span data-icon="edit" data-size="12"></span>编辑</button>` : ""}
@@ -563,6 +626,7 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
         <button class="btn btn--primary btn--sm" data-act="save"><span data-icon="save" data-size="12"></span>保存</button>` : ""}
     `;
     viewerCol.append(bar);
+    paintIcons(bar);
 
     const modeBtn = bar.querySelector("[data-act='mode']");
     modeBtn?.addEventListener("click", () => {
@@ -571,23 +635,17 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
     });
     bar.querySelector("[data-act='edit']")?.addEventListener("click", () => {
       viewerMode = "edit";
+      isDirty = false;
+      syncLeaveGuard();
       paintViewer(originalContent);
     });
-    bar.querySelector("[data-act='cancel']")?.addEventListener("click", () => {
+    bar.querySelector("[data-act='cancel']")?.addEventListener("click", async () => {
+      if (isSaving) return;
+      if (!(await confirmDiscardIfDirty())) return;
       viewerMode = isMd ? "render" : "source";
+      isDirty = false;
+      syncLeaveGuard();
       paintViewer(originalContent);
-    });
-    bar.querySelector("[data-act='save']")?.addEventListener("click", async () => {
-      const ta = viewerCol.querySelector("textarea")!;
-      try {
-        await api.writeSkillMd(skillRef.id, ta.value);
-        toast("已保存", "success");
-        viewerMode = "render";
-        await store.refresh();
-        await loadFile();
-      } catch (e) {
-        toast(`保存失败：${e}`, "error");
-      }
     });
 
     if (viewerMode === "edit") {
@@ -595,8 +653,57 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
       ta.className = "skill-md-editor skpage__editor";
       ta.value = content;
       viewerCol.append(ta);
+      ta.focus();
+
+      const dirtyEl = bar.querySelector<HTMLElement>("[data-dirty]");
+      const cancelBtn = bar.querySelector<HTMLButtonElement>("[data-act='cancel']")!;
+      const saveBtn = bar.querySelector<HTMLButtonElement>("[data-act='save']")!;
+
+      ta.addEventListener("input", () => {
+        isDirty = ta.value !== originalContent;
+        if (dirtyEl) dirtyEl.hidden = !isDirty;
+        syncLeaveGuard();
+      });
+
+      const saveEdit = async () => {
+        if (isSaving || disposed) return;
+        isSaving = true;
+        saveBtn.disabled = true;
+        cancelBtn.disabled = true;
+        ta.disabled = true;
+        saveBtn.textContent = "保存中…";
+        try {
+          await api.writeSkillMd(skillRef.id, ta.value);
+          if (disposed) return;
+          isDirty = false;
+          syncLeaveGuard();
+          toast("已保存", "success");
+          viewerMode = "render";
+          await store.refresh();
+          await loadFile();
+        } catch (e) {
+          toast(`保存失败：${e}`, "error");
+          if (!disposed) {
+            saveBtn.disabled = false;
+            cancelBtn.disabled = false;
+            ta.disabled = false;
+            saveBtn.innerHTML = `<span data-icon="save" data-size="12"></span>保存`;
+            paintIcons(saveBtn);
+            ta.focus();
+          }
+        } finally {
+          isSaving = false;
+        }
+      };
+
+      activeSaveHandler = saveEdit;
+      saveBtn.addEventListener("click", () => {
+        void saveEdit();
+      });
       return;
     }
+
+    syncLeaveGuard();
 
     if (isMd && viewerMode === "render") {
       const pane = document.createElement("div");
@@ -604,8 +711,8 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
       if (!content.trim()) {
         pane.innerHTML = `<div style="color:var(--ink-mute);font-style:italic">（空文件）</div>`;
       } else {
-        const html = marked.parse(content, { async: false }) as string;
-        pane.innerHTML = html;
+        pane.append(renderSafeMarkdown(content));
+        bindSafeMarkdownLinks(pane);
       }
       viewerCol.append(pane);
     } else {
@@ -616,8 +723,18 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
     }
   }
 
+  // ⌘S / Ctrl+S 保存 SKILL.md 编辑态。
+  const onKeyDown = (e: KeyboardEvent) => {
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s") {
+      if (viewerMode === "edit" && activeSaveHandler && !isModalOpen()) {
+        e.preventDefault();
+        void activeSaveHandler();
+      }
+    }
+  };
+  document.addEventListener("keydown", onKeyDown);
+
   // ---- 启动 + store 订阅（只刷新信息区，文件区状态不丢）----
-  // ---- 启动 ----
   // 关键：把页面挂到 mount 上（此前漏了这一行，整个页面渲染进了游离节点，
   // 表现为详情页空白且无任何报错）。
   mount.append(view);
@@ -627,13 +744,19 @@ function renderDetail(mount: HTMLElement, opts: { skillId?: string; localPath?: 
   loadFile();
   paintIcons(view);
 
-  if (managed) {
-    const unsub = store.subscribe(paintInfo);
-    mount.addEventListener("cleanup", () => unsub(), { once: true });
-  } else {
+  const unsub = managed ? store.subscribe(paintInfo) : null;
+  mount.addEventListener("cleanup", () => {
+    disposed = true;
+    unsub?.();
+    document.removeEventListener("keydown", onKeyDown);
+    setRouteLeaveGuard(null);
+  }, { once: true });
+
+  if (!managed) {
     // 未纳管：异步补齐 frontmatter 名称/描述与大小/修改时间。
     api.localSkillMeta(basePath)
       .then((meta) => {
+        if (disposed) return;
         localMeta = meta;
         head.querySelector("[data-title-name]")!.textContent = meta.name || fallbackName;
         const descEl = head.querySelector<HTMLElement>("[data-desc]")!;

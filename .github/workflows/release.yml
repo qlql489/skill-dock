@@ -9,7 +9,7 @@
 #        TAURI_SIGNING_PRIVATE_KEY           = contents of the private key file
 #        TAURI_SIGNING_PRIVATE_KEY_PASSWORD  = key password (may be empty)
 #
-# Flow: tag push → 3 build jobs (mac arm64 / mac x64 / win msi, all signed) →
+# Flow: tag push → 4 build jobs (mac arm64 / mac x64 / win msi / linux x64 deb+AppImage, all signed) →
 # publish job collects artifacts, generates latest.json (signature field is the
 # base64 of each .sig file's full content — that's what tauri-plugin-updater
 # expects), then creates the GitHub Release. The client endpoint
@@ -39,6 +39,10 @@ jobs:
             updater-arch: x64
           - platform: windows-2022 # Windows x64
             target: x86_64-pc-windows-msvc
+          - platform: ubuntu-22.04 # Linux x64 (.deb + .AppImage)
+            target: x86_64-unknown-linux-gnu
+            updater-arch: x64
+            build-args: "--bundles deb,appimage"
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -64,6 +68,22 @@ jobs:
         with:
           workspaces: src-tauri
 
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
@@ -88,7 +108,8 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pnpm exec tauri build --target ${{ matrix.target }}
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: pnpm exec tauri build --target ${{ matrix.target }} ${{ matrix.build-args }}
 
       - name: Stage artifacts (macOS)
         if: runner.os == 'macOS'
@@ -112,6 +133,24 @@ jobs:
           mkdir -p stage
           cp "${BUNDLE}"/msi/*.msi "stage/SkillDock-v${VERSION}-Windows.msi"
           cp "${BUNDLE}"/msi/*.msi.sig "stage/SkillDock-v${VERSION}-Windows.msi.sig"
+
+      - name: Stage artifacts (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          UPDATER_ARCH: ${{ matrix.updater-arch }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          BUNDLE="src-tauri/target/${{ matrix.target }}/release/bundle"
+          mkdir -p stage
+          cp "${BUNDLE}"/deb/*.deb "stage/SkillDock-v${VERSION}-Linux-${UPDATER_ARCH}.deb"
+          cp "${BUNDLE}"/appimage/*.AppImage "stage/SkillDock-v${VERSION}-Linux-${UPDATER_ARCH}.AppImage"
+          if compgen -G "${BUNDLE}/appimage/*.AppImage.sig" > /dev/null; then
+            cp "${BUNDLE}"/appimage/*.AppImage.sig "stage/SkillDock-v${VERSION}-Linux-${UPDATER_ARCH}.AppImage.sig"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "::error::Missing signed .AppImage.sig artifact for release tag"
+            exit 1
+          fi
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -146,6 +185,7 @@ jobs:
           SIG_AARCH64="$(base64 -w0 "stage/SkillDock_aarch64.app.tar.gz.sig")"
           SIG_X64="$(base64 -w0 "stage/SkillDock_x64.app.tar.gz.sig")"
           SIG_WINDOWS="$(base64 -w0 "stage/SkillDock-v${VERSION}-Windows.msi.sig")"
+          SIG_LINUX_X64="$(base64 -w0 "stage/SkillDock-v${VERSION}-Linux-x64.AppImage.sig")"
           BASE="https://github.com/${REPO}/releases/download/${GITHUB_REF_NAME}"
           jq -n \
             --arg version "$VERSION" \
@@ -153,16 +193,19 @@ jobs:
             --arg sig_aarch64 "$SIG_AARCH64" \
             --arg sig_x64 "$SIG_X64" \
             --arg sig_windows "$SIG_WINDOWS" \
+            --arg sig_linux_x64 "$SIG_LINUX_X64" \
             --arg url_aarch64 "$BASE/SkillDock_aarch64.app.tar.gz" \
             --arg url_x64 "$BASE/SkillDock_x64.app.tar.gz" \
             --arg url_windows "$BASE/SkillDock-v${VERSION}-Windows.msi" \
+            --arg url_linux_x64 "$BASE/SkillDock-v${VERSION}-Linux-x64.AppImage" \
             '{version: $version,
               notes: "See the GitHub release notes for details.",
               pub_date: $pub_date,
               platforms: {
                 "darwin-aarch64": {signature: $sig_aarch64, url: $url_aarch64},
                 "darwin-x86_64":  {signature: $sig_x64,      url: $url_x64},
-                "windows-x86_64": {signature: $sig_windows,  url: $url_windows}
+                "windows-x86_64": {signature: $sig_windows,  url: $url_windows},
+                "linux-x86_64":   {signature: $sig_linux_x64, url: $url_linux_x64}
               }}' > stage/latest.json
           cat stage/latest.json
 
@@ -179,4 +222,7 @@ jobs:
             stage/*.app.tar.gz.sig
             stage/*.msi
             stage/*.msi.sig
+            stage/*.deb
+            stage/*.AppImage
+            stage/*.AppImage.sig
             stage/latest.json

@@ -46,6 +46,7 @@ export default defineConfig({
         items: [
           { text: '概览', link: '/settings/' },
           { text: '外观与通用', link: '/settings/appearance' },
+          { text: '网络代理', link: '/settings/network' },
           { text: '应用更新', link: '/settings/app-update' },
           { text: '数据目录与安全模型', link: '/settings/data' },
         ],

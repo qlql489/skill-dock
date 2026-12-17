@@ -8,6 +8,7 @@
 
 import { getVersion } from "@tauri-apps/api/app";
 import tauriConfig from "../src-tauri/tauri.conf.json";
+import { getProxySettingsCache, getUpdaterProxyUrl, loadProxySettings } from "./prefs";
 import { check, type Update } from "./lib/tauri-updater";
 import { relaunch } from "./lib/tauri-process";
 import { toast } from "./toast";
@@ -25,6 +26,10 @@ export interface UpdateState {
   status: UpdateStatus;
   /** 新版本号;available / downloading / ready 时有值。 */
   version: string | null;
+  /** 发布说明（Markdown）；有更新时用于侧栏悬浮的「更新日志」。 */
+  notes: string | null;
+  /** 发布日期（RFC3339/ISO 字符串）。 */
+  date: string | null;
   /** 0-100,仅 downloading 阶段有效。 */
   progress: number;
   /** error 时的可读原因,或未配置时的说明。 */
@@ -58,7 +63,7 @@ export const UPDATER_DISABLED_REASON = !configuredPubkey
     ? "自动更新未启用:缺少更新源地址。"
     : "自动更新未启用:请先把 tauri.conf.json 里的 pubkey 与 endpoint 换成真实值。";
 
-let state: UpdateState = { status: "idle", version: null, progress: 0, message: null };
+let state: UpdateState = { status: "idle", version: null, notes: null, date: null, progress: 0, message: null };
 let handle: Update | null = null;
 const listeners = new Set<() => void>();
 let appVersionPromise: Promise<string> | null = null;
@@ -109,33 +114,64 @@ export async function checkForAppUpdate(options: { silent?: boolean } = {}): Pro
     if (!silent) setState({ status: "error", message: UPDATER_DISABLED_REASON });
     return;
   }
-  if (state.status === "checking" || state.status === "downloading") return;
+  // ready = 已下载安装、等待重启：不要让 10 分钟后的静默复查把「重启更新」
+  // 状态覆盖回「完成更新」。
+  if (state.status === "checking" || state.status === "downloading" || state.status === "ready") return;
+  const prevState = state;
   setState({ status: "checking", message: null });
   try {
-    const update = await check();
+    // 启动预载通常已经完成；手点得特别早时补一次，确保首个检查也走代理。
+    if (!getProxySettingsCache()) await loadProxySettings();
+    const proxy = getUpdaterProxyUrl();
+    const update = await check(proxy ? { proxy } : {});
     if (update) {
       const firstDiscovery = handle === null;
       handle = update;
-      setState({ status: "available", version: update.version, message: null });
+      setState({
+        status: "available",
+        version: update.version,
+        notes: update.body ?? null,
+        date: update.date ?? null,
+        message: null,
+      });
       if (silent && firstDiscovery) {
-        toast(`发现新版本 v${update.version},可在 设置 → 应用更新 安装`, "info");
+        toast(`发现新版本 v${update.version}，点击左下角「完成更新」安装`, "info");
       }
     } else {
       await handle?.close().catch(() => {});
       handle = null;
-      setState({ status: "latest", version: null, message: null });
+      setState({ status: "latest", version: null, notes: null, date: null, message: null });
       if (!silent) toast("已是最新版本", "success");
     }
   } catch (error) {
+    if (silent && handle !== null && prevState.status === "available") {
+      setState({
+        status: prevState.status,
+        version: prevState.version,
+        notes: prevState.notes,
+        date: prevState.date,
+        message: prevState.message,
+      });
+      return;
+    }
     await handle?.close().catch(() => {});
     handle = null;
-    setState({ status: "error", message: mapUpdateErrorMessage(error) });
+    setState({
+      status: "error",
+      version: null,
+      notes: null,
+      date: null,
+      message: mapUpdateErrorMessage(error),
+    });
   }
 }
 
 /** 下载并安装新版本(不重启;重启交给 relaunchToUpdate)。 */
 export async function downloadAndInstallUpdate(): Promise<void> {
-  if (!handle) return;
+  if (!handle) {
+    await checkForAppUpdate({ silent: true });
+    if (!handle) return;
+  }
   setState({ status: "downloading", progress: 0, message: null });
   let total = 0;
   let done = 0;

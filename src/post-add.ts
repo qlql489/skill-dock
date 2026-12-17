@@ -12,7 +12,8 @@
 
 import { api } from "./api";
 import { store, tildePath } from "./store";
-import { openModal } from "./modal";
+import { openModal, isModalOpen } from "./modal";
+import { hasUnsavedEditor } from "./nav-guard";
 import { paintIcons } from "./icon";
 import { toast } from "./toast";
 import { getAddDefaultInstallTargets } from "./prefs";
@@ -39,13 +40,30 @@ export function cancelPendingPostAdd(sourceId: string): void {
 /** Called from the `source-scanned` event handler. If the source is one we
  *  just added, pop the post-add config modal. Returns true if a prompt was
  *  shown. */
-export async function maybePromptPostAdd(sourceId: string): Promise<boolean> {
+export async function maybePromptPostAdd(
+  sourceId: string,
+  opts?: { deferToToast?: boolean },
+): Promise<boolean> {
   const kind = pending.get(sourceId);
   if (!kind) return false;
   pending.delete(sourceId);
   await store.refresh();
   const src = store.get().sources.find((s) => s.id === sourceId);
   if (!src) return false;
+
+  if (opts?.deferToToast || isModalOpen() || hasUnsavedEditor()) {
+    toast(`「${src.name}」就绪 · 扫描到 ${src.skill_count} 个 skill`, "success", {
+      ttl: 12000,
+      action: {
+        label: "去配置",
+        onClick: () => {
+          void openPostAddForSource(sourceId);
+        },
+      },
+    });
+    return true;
+  }
+
   openPostAddPicker(sourceId, src.name, src.skill_count, kind);
   return true;
 }
@@ -267,7 +285,20 @@ function openPostAddPicker(
   footer.querySelector("[data-act='later']")!.addEventListener("click", () => modal.close());
   footer.querySelector("[data-act='apply']")!.addEventListener("click", async () => {
     const btn = footer.querySelector("[data-act='apply']") as HTMLButtonElement;
+    const willInstallAll = chosen === "all" && excludedRel.size < sourceSkills.length;
+    const targetIds = willInstallAll
+      ? Array.from(
+          body.querySelectorAll<HTMLInputElement>("input[type='checkbox'][data-tid]:checked"),
+        ).map((c) => c.dataset.tid!)
+      : [];
+    if (willInstallAll && targetIds.length === 0) {
+      toast("请至少勾选一个 agent", "error");
+      return;
+    }
+
     btn.disabled = true;
+    modal.setBusy(true);
+    let shouldClose = false;
     try {
       // ① 先落实导入范围：未勾选的进隐藏集（重扫也不会回来）。
       if (excludedRel.size > 0) {
@@ -275,6 +306,7 @@ function openPostAddPicker(
         if (chosen === "all" && excludedRel.size === sourceSkills.length) {
           toast("全部 skill 已排除，来源已留空库", "info");
           await store.refresh();
+          shouldClose = true;
           return;
         }
       }
@@ -283,25 +315,18 @@ function openPostAddPicker(
         // Nothing to do — source already scanned into the library.
         await store.refresh();
         toast(`已添加 ${skillCount} 个 skill，可去 skills 页安装`, "success");
+        shouldClose = true;
         return;
       }
       // "全部安装"
-      const targetIds = Array.from(
-        body.querySelectorAll<HTMLInputElement>("input[type='checkbox'][data-tid]:checked"),
-      ).map((c) => c.dataset.tid!);
-      if (targetIds.length === 0) {
-        toast("请至少勾选一个 agent", "error");
-        btn.disabled = false;
-        return;
-      }
       const watchChecked = canWatch
         ? (body.querySelector<HTMLInputElement>("input[data-watch]")?.checked ?? false)
         : false;
 
       if (canWatch && watchChecked) {
-        // set_source_auto_sync installs all current skills to the targets AND
-        // starts the folder watcher — one call does both.
-        await api.setSourceAutoSync(sourceId, targetIds);
+        // 这里是「全部安装 + 监听」，installExisting=true：先补齐当前技能，
+        // 再建立基线，之后新增的继续自动安装。
+        await api.setSourceAutoSync(sourceId, targetIds, true);
       } else {
         // Batch-install all skills to each chosen target, no watcher.
         let totalInstalled = 0;
@@ -317,10 +342,13 @@ function openPostAddPicker(
       }
       await store.refresh();
       toast("来源已配置", "success");
+      shouldClose = true;
     } catch (e) {
       toast(`配置失败：${e}`, "error");
     } finally {
-      modal.close();
+      modal.setBusy(false);
+      if (shouldClose) modal.close();
+      else btn.disabled = false;
     }
   });
 }

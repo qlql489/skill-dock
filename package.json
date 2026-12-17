@@ -1,7 +1,7 @@
 {
   "name": "skill-dock",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "concurrently -k -n vite,tauri -c blue,magenta \"npm:dev:frontend\" \"npm:dev:tauri\"",
@@ -14,6 +14,7 @@
     "tauri": "node ./scripts/sync-version.mjs && tauri",
     "tauri:build": "node ./scripts/sync-version.mjs && tauri build --config src-tauri/tauri.private-ci.conf.json",
     "tauri:build:signed": "node ./scripts/sync-version.mjs && tauri build",
+    "tauri:build:linux": "bash ./scripts/build-linux-docker.sh",
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
     "docs:preview": "vitepress preview docs"

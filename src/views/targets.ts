@@ -16,6 +16,7 @@ import { toast } from "../toast";
 import { ask, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { escapeHtml } from "./library";
 import { openModal } from "../modal";
+import { preserveScroll } from "../dom";
 import { agentIconMarkup } from "../agent-icons";
 import { getShowLinkedAgents, getVaultPath } from "../prefs";
 import { sharedNode, linkedChildren } from "../targets-links";
@@ -462,19 +463,30 @@ export function renderTargets(mount: HTMLElement): void {
   // 但拖拽/启停会触发重绘，保留状态体验更稳）。
   let linkedOpen = false;
 
+  let disposed = false;
+
   // 计数只在本页进入时扫一次磁盘；store 重绘复用缓存，不重复扫描。
   let counts: Map<string, KindCounts> | null = null;
   api.discoverAgentSkills()
     .then((entries) => {
+      if (disposed) return;
       counts = aggregate(entries);
       paint();
     })
     .catch(() => {
+      if (disposed) return;
       counts = new Map();
       paint();
     });
 
   function paint() {
+    if (disposed) return;
+    preserveScroll(mount, () => {
+      paintInner();
+    });
+  }
+
+  function paintInner() {
     const snap = store.get();
     view.innerHTML = "";
 
@@ -651,24 +663,6 @@ export function renderTargets(mount: HTMLElement): void {
         location.hash = "#/settings/general";
       });
     });
-    // 关联列表里的「解除关联」：恢复用自己的目录接收安装
-    view.querySelectorAll<HTMLButtonElement>("[data-unlink]").forEach((button) => {
-      button.addEventListener("click", async (event) => {
-        event.stopPropagation();
-        const id = button.dataset.unlink!;
-        const target = store.get().targets.find((t) => t.id === id);
-        if (!target) return;
-        button.disabled = true;
-        try {
-          await api.setTargetLink(id, null);
-          await store.refresh();
-          toast(`已解除「${target.name}」的关联，安装恢复落它自己的目录`, "success");
-        } catch (error) {
-          toast(`解除关联失败：${error}`, "error");
-          button.disabled = false;
-        }
-      });
-    });
   }
 
   // ------------------------------------------------------------------
@@ -784,7 +778,9 @@ export function renderTargets(mount: HTMLElement): void {
       ${isCustomTarget(tgt) ? `<button class="btn btn--ghost btn--icon" data-remove="${escapeHtml(tgt.id)}" title="移除这个自定义目标"><span data-icon="delete" data-size="13"></span></button>` : ""}
     `;
 
-    const pathHtml = `${escapeHtml(tildePath(tgt.skills_dir))}${extrasBadge(tgt)}${tgt.is_shared_dir ? nodeBadges(tgt, linkedOpen) : sharedBadge(tgt)}`;
+    const pathText = escapeHtml(tildePath(tgt.skills_dir));
+    const badgesHtml = `${extrasBadge(tgt)}${tgt.is_shared_dir ? nodeBadges(tgt, linkedOpen) : sharedBadge(tgt)}`;
+    const pathHtml = `${pathText}${badgesHtml}`;
 
     if (isCard) {
       const headEl = document.createElement("div");
@@ -795,8 +791,16 @@ export function renderTargets(mount: HTMLElement): void {
       const path = document.createElement("div");
       path.className = "tcard__path";
       path.title = tgt.skills_dir;
-      path.innerHTML = pathHtml;
+      path.innerHTML = pathText;
       el.append(path);
+      // 徽章单独一行：路径是单行省略号，挤在同一行会把「支持 N 个 Agent」
+      // 胶囊裁成「…」。
+      if (badgesHtml) {
+        const badges = document.createElement("div");
+        badges.className = "tcard__badges";
+        badges.innerHTML = badgesHtml;
+        el.append(badges);
+      }
       el.append(renderStats(tgt));
     } else {
       el.innerHTML = `
@@ -844,44 +848,34 @@ export function renderTargets(mount: HTMLElement): void {
   }
 
   // ------------------------------------------------------------------
-  // 共享目录节点的关联列表（就地展开）。关联名额定死（后端默认关联
-  // 迁移维护），这里只提供查看/启停/编辑/解除关联。
+  // 共享目录节点的关联列表（就地展开）：图标 + 名称的网格，一行多个、
+  // 自动换行。只负责「谁在用这个通用目录」的可视化与跳转，不带启停/
+  // 解除关联等操作 —— 关联名单由后端默认关联迁移维护。
   // ------------------------------------------------------------------
   function renderLinkedList(node: AgentTarget): HTMLElement {
     const wrap = document.createElement("div");
-    wrap.className = "tgt-link-list";
+    wrap.className = "tgt-link-grid";
     if (viewMode === "cards") wrap.style.gridColumn = "1 / -1";
     const children = linkedChildren(node.id, store.get().targets);
     if (children.length === 0) {
       wrap.insertAdjacentHTML("beforeend",
-        `<div class="tgt-link-row" style="cursor:default;color:var(--ink-mute)">还没有关联的 Agent —— 兼容 ~/.agents/skills 的 Agent 会在检测到后自动关联到这里。</div>`);
+        `<div class="tgt-link-empty">还没有关联的 Agent —— 兼容 ~/.agents/skills 的 Agent 会在检测到后自动关联到这里。</div>`);
+      return wrap;
     }
     for (const c of children) {
       const n = counts?.get(c.id)?.total;
-      const row = document.createElement("div");
-      row.className = "tgt-link-row";
-      // 折叠时关联子项不出现在 Agents 列表里，启停也收在这行：开关随
-      // wireSwitches 的 data-toggle 全局绑定走同一个启停口径。
-      row.innerHTML = `
-        <div class="src-row__main">
-          <h3 class="src-row__name src-row__name--agent">${agentIconMarkup(c.id, c.name, "agent-icon--row")}<span>${escapeHtml(c.name)}</span></h3>
-          <div class="src-row__path" title="该 Agent 自己的目录（只观察，不接收安装）">${escapeHtml(tildePath(c.skills_dir))} · ${n ?? "…"} 个技能</div>
-        </div>
-        <div class="src-row__actions">
-          <span class="settings-agent-row__state is-muted">${c.enabled ? (c.detected ? "已启用" : "未检测到") : "已停用"}</span>
-          <button class="switch ${c.enabled ? "is-on" : ""}" data-toggle="${escapeHtml(c.id)}"
-                  role="switch" aria-checked="${c.enabled}"
-                  title="${c.enabled ? "停用" : "启用"} ${escapeHtml(c.name)}">
-            <span class="switch__thumb"></span>
-          </button>
-          <button class="btn btn--ghost btn--icon" data-edit="${escapeHtml(c.id)}" title="编辑名称与技能目录"><span data-icon="edit" data-size="13"></span></button>
-          <button class="btn btn--ghost btn--sm" data-unlink="${escapeHtml(c.id)}" title="解除关联：安装恢复落它自己的目录">解除关联</button>
-        </div>
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "tgt-link-item";
+      item.title = `${c.name}${c.enabled ? "" : "（已停用）"} · 自己的目录 ${tildePath(c.skills_dir)}（只观察，不接收安装）${n === undefined ? "" : ` · ${n} 个技能`}`;
+      item.innerHTML = `
+        <span class="tgt-link-item__icon">${agentIconMarkup(c.id, c.name, "agent-icon--grid")}</span>
+        <span class="tgt-link-item__name">${escapeHtml(c.name)}</span>
       `;
-      row.addEventListener("click", () => {
+      item.addEventListener("click", () => {
         location.hash = `#/agent-skills/${encodeURIComponent(c.id)}`;
       });
-      wrap.append(row);
+      wrap.append(item);
     }
     paintIcons(wrap);
     return wrap;
@@ -889,5 +883,8 @@ export function renderTargets(mount: HTMLElement): void {
 
   paint();
   const unsub = store.subscribe(paint);
-  mount.addEventListener("cleanup", () => unsub(), { once: true });
+  mount.addEventListener("cleanup", () => {
+    disposed = true;
+    unsub();
+  }, { once: true });
 }

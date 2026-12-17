@@ -14,14 +14,16 @@
 //! 且自动继承用户环境的代理/证书配置)。
 //!
 //! 安装分两条路:
-//!   - skillssh:克隆 GitHub 仓库 → find_skill_dir → 复制进 market 目录。
+//!   - skillssh:克隆 GitHub 仓库 → find_skill_dir → 复制进安装目标目录。
 //!   - skillhub / clawhub:curl -L 下载 zip → archive::extract_archive 安全解压
 //!     (zip-slip 防护 + symlink 不落地)→ 定位 skill 目录 → 复制。
 //!
-//! 所有已装技能记在 `market/.market-registry.json`(含 provider),用于冲突
-//! 判定:同源重装 = 覆盖更新,异源同名 = 自动 `-N` 后缀并存,绝不静默覆盖
-//! 来历不明的同名目录。首次安装会把 market 目录注册为常驻本地来源
-//! 「Skill 市场」,享受 watcher 自动重扫,之后照常软链安装到各 agent。
+//! 安装目标由设置「市场安装仓库」决定:默认是中央仓库(与其他来源的 skill
+//! 一视同仁),也可以切换成任一本地来源。所有已装技能记在
+//! `<数据目录>/market/.market-registry.json`(含 provider 与所在仓库根),用于
+//! 冲突判定:同源同仓库重装 = 覆盖更新,异源同名 = 自动 `-N` 后缀并存,绝不
+//! 静默覆盖来历不明的同名目录。安装后扫描目标来源,之后照常软链安装到各
+//! agent。旧版本装在 `<数据目录>/market/` 的技能继续可用,登记表按旧根兼容。
 
 use crate::paths::{data_dir, repos_dir};
 use crate::state::{PersistedState, Source, SourceKind, SourceMode};
@@ -96,7 +98,43 @@ fn make_entry(provider: &str, skill_id: &str, name: &str, source: &str, installs
     }
 }
 
-/// 已装市场技能的登记记录(落盘在 market/.market-registry.json)。
+/// 市场列表/搜索的分页返回结构。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketPage {
+    pub entries: Vec<MarketEntry>,
+    pub page: usize,
+    pub page_size: usize,
+    pub total: u64,
+    pub has_more: bool,
+}
+
+/// 内存切片分页：用于一次性拉回全量/TopN 的市场源（skills.sh、ClawHub）。
+fn slice_page(all: &[MarketEntry], page: usize, page_size: usize) -> MarketPage {
+    let page_size = page_size.clamp(1, 100);
+    let total = all.len() as u64;
+    if all.is_empty() {
+        return MarketPage {
+            entries: Vec::new(),
+            page: 1,
+            page_size,
+            total: 0,
+            has_more: false,
+        };
+    }
+    let total_pages = all.len().div_ceil(page_size);
+    let page = page.clamp(1, total_pages);
+    let start = (page - 1) * page_size;
+    let end = (start + page_size).min(all.len());
+    MarketPage {
+        entries: all[start..end].to_vec(),
+        page,
+        page_size,
+        total,
+        has_more: end < all.len(),
+    }
+}
+
+/// 已装市场技能的登记记录(落盘在 `<数据目录>/market/.market-registry.json`)。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarketRecord {
     /// skillssh | clawhub | skillhub。旧记录缺省视为 skillssh。
@@ -106,7 +144,10 @@ pub struct MarketRecord {
     /// skillhub 无作者概念,为空串。
     pub source: String,
     pub skill_id: String,
-    /// market 根目录下的目录名。
+    /// 所在仓库根目录（绝对路径）。旧登记表无此字段 = 旧 market 目录。
+    #[serde(default)]
+    pub root: String,
+    /// 仓库根目录下的目录名。
     pub dir: String,
     pub commit: Option<String>,
     pub installed_at: String,
@@ -231,8 +272,6 @@ struct SkillhubResp {
 struct SkillhubData {
     #[serde(default)]
     skills: Vec<SkillhubSkill>,
-    /// 保留给将来做分页;当前前端按页拉取,不消费它。
-    #[allow(dead_code)]
     #[serde(default)]
     total: u64,
 }
@@ -255,7 +294,7 @@ struct SkillhubSkill {
 #[derive(Debug, Deserialize)]
 struct SearchResp {
     #[serde(default)]
-    skills: Vec<MarketEntry>,
+    skills: Vec<SkillsshRaw>,
 }
 
 // ---------------------------------------------------------------------------
@@ -290,20 +329,20 @@ fn http_download(url: &str, dest: &Path) -> Result<u64> {
     if which::which("curl").is_err() {
         bail!("系统没有 curl,无法访问 skill 市场");
     }
-    let out = Command::new("curl")
-        .args([
-            "-sSf",
-            "--location",
-            "--max-time",
-            DOWNLOAD_TIMEOUT_SECS,
-            "-A",
-            BROWSER_UA,
-            "-o",
-            &dest.to_string_lossy(),
-            url,
-        ])
-        .output()
-        .context("启动 curl 下载失败")?;
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sSf",
+        "--location",
+        "--max-time",
+        DOWNLOAD_TIMEOUT_SECS,
+        "-A",
+        BROWSER_UA,
+        "-o",
+        &dest.to_string_lossy(),
+        url,
+    ]);
+    crate::proxy::apply_to_command(&mut cmd);
+    let out = cmd.output().context("启动 curl 下载失败")?;
     if !out.status.success() {
         let _ = std::fs::remove_file(dest);
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -317,18 +356,18 @@ fn http_get_full(url: &str, timeout: &str) -> Result<Vec<u8>> {
     if which::which("curl").is_err() {
         bail!("系统没有 curl,无法访问 skill 市场");
     }
-    let out = Command::new("curl")
-        .args([
-            "-sSf",
-            "--location",
-            "--max-time",
-            timeout,
-            "-A",
-            BROWSER_UA,
-            url,
-        ])
-        .output()
-        .context("启动 curl 失败")?;
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sSf",
+        "--location",
+        "--max-time",
+        timeout,
+        "-A",
+        BROWSER_UA,
+        url,
+    ]);
+    crate::proxy::apply_to_command(&mut cmd);
+    let out = cmd.output().context("启动 curl 失败")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!("请求市场数据失败: {err}");
@@ -336,19 +375,81 @@ fn http_get_full(url: &str, timeout: &str) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-/// 搜索市场技能。query 为空时返回错误(前端空态走榜单)。
-pub fn search(provider: &str, query: &str, limit: usize) -> Result<Vec<MarketEntry>> {
+/// 搜索结果短期缓存 TTL —— 切页时免重复请求上游（skills.sh / ClawHub 一次拿 Top100）。
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(90);
+/// 一次性搜索源上限（skills.sh / ClawHub 上游均支持到 100）。
+const SEARCH_FETCH_LIMIT: usize = 100;
+
+/// 搜索市场技能（分页）。query 为空时返回错误(前端空态走榜单)。
+pub fn search(
+    provider: &str,
+    query: &str,
+    page: usize,
+    page_size: usize,
+    force_refresh: bool,
+) -> Result<MarketPage> {
+    let page = page.max(1);
+    let page_size = page_size.clamp(1, 100);
     match provider {
-        PROVIDER_CLAWHUB => clawhub_search(query, limit),
-        PROVIDER_SKILLHUB => skillhub_search(query, limit),
-        _ => skillssh_search(query, limit),
+        PROVIDER_SKILLHUB => skillhub_search(query, page, page_size),
+        PROVIDER_CLAWHUB => {
+            let q = query.trim();
+            if q.is_empty() {
+                bail!("搜索词为空");
+            }
+            let all = if !force_refresh {
+                cached_search(PROVIDER_CLAWHUB, q)
+            } else {
+                None
+            };
+            let all = match all {
+                Some(hit) => hit,
+                None => {
+                    let fetched = clawhub_search(q, SEARCH_FETCH_LIMIT)?;
+                    store_search(PROVIDER_CLAWHUB, q, fetched.clone());
+                    fetched
+                }
+            };
+            Ok(slice_page(&all, page, page_size))
+        }
+        _ => {
+            let q = query.trim();
+            if q.is_empty() {
+                bail!("搜索词为空");
+            }
+            let all = if !force_refresh {
+                cached_search(PROVIDER_SKILLSSH, q)
+            } else {
+                None
+            };
+            let all = match all {
+                Some(hit) => hit,
+                None => {
+                    let fetched = skillssh_search(q, SEARCH_FETCH_LIMIT)?;
+                    store_search(PROVIDER_SKILLSSH, q, fetched.clone());
+                    fetched
+                }
+            };
+            Ok(slice_page(&all, page, page_size))
+        }
     }
 }
 
-/// 榜单。board 仅对 skillssh 有区分(clawhub 走 trending,skillhub 按下载量)。
-/// 榜单缓存：按 (provider, board) 分槽，互不挤占；TTL 5 分钟。
+/// 全量榜单缓存：按 (provider, board) 分槽，互不挤占；TTL 5 分钟。
 static LEADERBOARD_CACHE: Lazy<Mutex<HashMap<(String, String), (Instant, Vec<MarketEntry>)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 分页榜单缓存（SkillHub 按页真分页）：按 (provider, board, page, page_size) 分槽；TTL 5 分钟。
+static PAGE_CACHE: Lazy<Mutex<HashMap<(String, String, usize, usize), (Instant, MarketPage)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 一次性搜索源缓存（skills.sh / ClawHub）：按 (provider, normalized_query) 分槽；TTL 90 秒。
+static SEARCH_CACHE: Lazy<Mutex<HashMap<(String, String), (Instant, Vec<MarketEntry>)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 落库临界区串行化：并发安装时「选目录 → 复制 → 写登记表」不能交错，
+/// 否则登记表会互相覆盖，同名目录也可能被同时选中。
+static INSTALL_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
 fn cached_leaderboard(provider: &str, board: &str) -> Option<Vec<MarketEntry>> {
     let guard = LEADERBOARD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -365,18 +466,80 @@ fn store_leaderboard(provider: &str, board: &str, entries: Vec<MarketEntry>) {
         .insert((provider.to_string(), board.to_string()), (Instant::now(), entries));
 }
 
-/// 榜单。board 仅对 skillssh 有区分(clawhub 走 trending,skillhub 按下载量)。
-pub fn leaderboard(provider: &str, board: &str) -> Result<Vec<MarketEntry>> {
-    if let Some(hit) = cached_leaderboard(provider, board) {
-        return Ok(hit);
+fn cached_page(provider: &str, board: &str, page: usize, page_size: usize) -> Option<MarketPage> {
+    let guard = PAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get(&(provider.to_string(), board.to_string(), page, page_size)) {
+        Some((at, data)) if at.elapsed() < LEADERBOARD_TTL => Some(data.clone()),
+        _ => None,
     }
-    let entries = match provider {
-        PROVIDER_CLAWHUB => clawhub_trending()?,
-        PROVIDER_SKILLHUB => skillhub_list()?,
-        _ => skillssh_leaderboard(board)?,
+}
+
+fn store_page(provider: &str, board: &str, page: usize, page_size: usize, data: MarketPage) {
+    PAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        (provider.to_string(), board.to_string(), page, page_size),
+        (Instant::now(), data),
+    );
+}
+
+fn cached_search(provider: &str, query: &str) -> Option<Vec<MarketEntry>> {
+    let guard = SEARCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (provider.to_string(), query.to_lowercase());
+    match guard.get(&key) {
+        Some((at, entries)) if at.elapsed() < SEARCH_CACHE_TTL => Some(entries.clone()),
+        _ => None,
+    }
+}
+
+fn store_search(provider: &str, query: &str, entries: Vec<MarketEntry>) {
+    let mut guard = SEARCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 64 {
+        guard.retain(|_, (at, _)| at.elapsed() < SEARCH_CACHE_TTL);
+    }
+    guard.insert(
+        (provider.to_string(), query.to_lowercase()),
+        (Instant::now(), entries),
+    );
+}
+
+/// 榜单（分页）。board 仅对 skillssh 有区分(clawhub 走 trending,skillhub 按下载量)。
+pub fn leaderboard(
+    provider: &str,
+    board: &str,
+    page: usize,
+    page_size: usize,
+    force_refresh: bool,
+) -> Result<MarketPage> {
+    let page = page.max(1);
+    let page_size = page_size.clamp(1, 100);
+
+    if provider == PROVIDER_SKILLHUB {
+        if !force_refresh {
+            if let Some(hit) = cached_page(provider, board, page, page_size) {
+                return Ok(hit);
+            }
+        }
+        let data = skillhub_list(page, page_size)?;
+        store_page(provider, board, page, page_size, data.clone());
+        return Ok(data);
+    }
+
+    let entries = if !force_refresh {
+        cached_leaderboard(provider, board)
+    } else {
+        None
     };
-    store_leaderboard(provider, board, entries.clone());
-    Ok(entries)
+    let entries = match entries {
+        Some(hit) => hit,
+        None => {
+            let fetched = match provider {
+                PROVIDER_CLAWHUB => clawhub_trending()?,
+                _ => skillssh_leaderboard(board)?,
+            };
+            store_leaderboard(provider, board, fetched.clone());
+            fetched
+        }
+    };
+    Ok(slice_page(&entries, page, page_size))
 }
 
 // ---- skills.sh ----
@@ -394,10 +557,17 @@ fn skillssh_search(query: &str, limit: usize) -> Result<Vec<MarketEntry>> {
     Ok(resp
         .skills
         .into_iter()
-        .map(|mut e| {
-            e.provider = PROVIDER_SKILLSSH.to_string();
-            e.id = entry_id(PROVIDER_SKILLSSH, &e.source, &e.skill_id);
-            e
+        .filter(|r| !r.skill_id.is_empty())
+        .map(|r| {
+            make_entry(
+                PROVIDER_SKILLSSH,
+                &r.skill_id,
+                if r.name.is_empty() { &r.skill_id } else { &r.name },
+                &r.source,
+                r.installs,
+                "",
+                r.is_official,
+            )
         })
         .collect())
 }
@@ -469,17 +639,18 @@ fn clawhub_trending() -> Result<Vec<MarketEntry>> {
 
 // ---- 腾讯 SkillHub ----
 
-fn skillhub_fetch(params: &str) -> Result<Vec<MarketEntry>> {
+fn skillhub_fetch_page(params: &str, page: usize, page_size: usize) -> Result<MarketPage> {
     let url = format!("{SKILLHUB_API}/api/skills?{params}");
     let body = http_get(&url)?;
     let resp: SkillhubResp = serde_json::from_str(&body).context("解析 SkillHub 响应失败")?;
     if resp.code != 0 {
         bail!("SkillHub 返回错误: {} ({})", resp.message, resp.code);
     }
-    Ok(resp
-        .data
-        .map(|d| d.skills)
-        .unwrap_or_default()
+    let (raw_total, skills) = match resp.data {
+        Some(d) => (d.total, d.skills),
+        None => (0, Vec::new()),
+    };
+    let entries: Vec<MarketEntry> = skills
         .into_iter()
         .filter(|s| !s.slug.is_empty())
         .map(|s| {
@@ -493,24 +664,40 @@ fn skillhub_fetch(params: &str) -> Result<Vec<MarketEntry>> {
                 false,
             )
         })
-        .collect())
+        .collect();
+    let seen_up_to = ((page - 1) * page_size + entries.len()) as u64;
+    let total = raw_total.max(seen_up_to);
+    let has_more = !entries.is_empty() && ((page * page_size) as u64) < total;
+    Ok(MarketPage {
+        entries,
+        page,
+        page_size,
+        total,
+        has_more,
+    })
 }
 
-fn skillhub_list() -> Result<Vec<MarketEntry>> {
+fn skillhub_list(page: usize, page_size: usize) -> Result<MarketPage> {
     // 按下载量降序 = 热度榜;默认排序是混杂的,不能直接用。
-    skillhub_fetch("page=1&pageSize=50&sortBy=downloads&order=desc")
+    let page_size = page_size.clamp(1, 60);
+    skillhub_fetch_page(
+        &format!("page={page}&pageSize={page_size}&sortBy=downloads&order=desc"),
+        page,
+        page_size,
+    )
 }
 
-fn skillhub_search(query: &str, limit: usize) -> Result<Vec<MarketEntry>> {
+fn skillhub_search(query: &str, page: usize, page_size: usize) -> Result<MarketPage> {
     let q = query.trim();
     if q.is_empty() {
         bail!("搜索词为空");
     }
-    let limit = limit.clamp(1, 60);
-    skillhub_fetch(&format!(
-        "page=1&pageSize={limit}&keyword={}",
-        urlencode(q)
-    ))
+    let page_size = page_size.clamp(1, 60);
+    skillhub_fetch_page(
+        &format!("page={page}&pageSize={page_size}&keyword={}", urlencode(q)),
+        page,
+        page_size,
+    )
 }
 
 /// skills.sh 榜单条目的原始形态(camelCase),解析后再统一成 MarketEntry。
@@ -619,26 +806,49 @@ fn scan_js_escaped_array(s: &str) -> Result<String> {
 // 安装
 // ---------------------------------------------------------------------------
 
-pub fn market_root() -> Result<PathBuf> {
+/// 旧版市场安装目录。新安装默认进中央仓库，但历史技能仍留在这里，
+/// 登记表本身也继续放在这个目录（与安装目标解耦）。
+pub fn legacy_market_root() -> Result<PathBuf> {
     Ok(data_dir()?.join("market"))
 }
 
 fn registry_path() -> Result<PathBuf> {
-    Ok(market_root()?.join(".market-registry.json"))
+    Ok(legacy_market_root()?.join(".market-registry.json"))
 }
 
-/// 读登记表;文件不存在(从未装过)返回空表。
+/// 登记表键 = 仓库根 + 目录名。同一目录名可能出现在不同仓库，
+/// 只用目录名做键会互相覆盖。
+fn registry_key(root: &Path, dir: &str) -> String {
+    format!("{}|{dir}", root.display())
+}
+
+/// 读登记表;文件不存在(从未装过)返回空表。旧记录没有 `root` 字段，
+/// 读入时补成旧 market 目录并把键迁移到「根|目录」形式。
 pub fn read_registry() -> Result<BTreeMap<String, MarketRecord>> {
     let path = registry_path()?;
     if !path.exists() {
         return Ok(BTreeMap::new());
     }
     let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+    let raw: BTreeMap<String, MarketRecord> =
+        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+    let legacy_root = legacy_market_root()?;
+    let mut out = BTreeMap::new();
+    for (_, mut record) in raw {
+        if record.root.trim().is_empty() {
+            record.root = legacy_root.to_string_lossy().to_string();
+        }
+        out.insert(registry_key(Path::new(&record.root), &record.dir), record);
+    }
+    Ok(out)
 }
 
 fn write_registry(reg: &BTreeMap<String, MarketRecord>) -> Result<()> {
     let path = registry_path()?;
+    // 登记表仍在旧 market 目录下；新安装可能只写中央仓库，这个目录可能还不存在。
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let bytes = serde_json::to_vec_pretty(reg)?;
     std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))
 }
@@ -721,27 +931,36 @@ fn sanitize_dir_name(s: &str) -> String {
     out
 }
 
-/// 安装入口:按 provider 分发。slow IO 全程无锁,调用方之后用短写锁补
-/// 来源注册/隐藏清理。
-pub fn install_skill(provider: &str, source: &str, skill_id: &str) -> Result<InstallOutcome> {
+/// 安装入口:按 provider 分发。`root` 是设置解析出的安装仓库。
+/// slow IO 全程无锁,调用方之后用短写锁补来源注册/隐藏清理。
+pub fn install_skill(
+    provider: &str,
+    source: &str,
+    skill_id: &str,
+    root: &Path,
+) -> Result<InstallOutcome> {
     match provider {
         PROVIDER_CLAWHUB => {
             validate_source_part(source, "作者 handle")?;
             validate_skill_id(skill_id)?;
             let url = format!("{CLAWHUB_BASE}/api/v1/download?slug={skill_id}&ownerHandle={source}");
-            install_zip_skill(PROVIDER_CLAWHUB, source, skill_id, &url)
+            install_zip_skill(PROVIDER_CLAWHUB, source, skill_id, &url, root)
         }
         PROVIDER_SKILLHUB => {
             validate_skill_id(skill_id)?;
             let url = format!("{SKILLHUB_API}/api/v1/download?slug={skill_id}");
-            install_zip_skill(PROVIDER_SKILLHUB, "", skill_id, &url)
+            install_zip_skill(PROVIDER_SKILLHUB, "", skill_id, &url, root)
         }
-        _ => download_skill_from_github(source, skill_id),
+        _ => download_skill_from_github(source, skill_id, root),
     }
 }
 
-/// 慢路径(无锁):克隆仓库 → 定位 skill → 复制进 market 根目录并登记。
-fn download_skill_from_github(owner_repo: &str, skill_id: &str) -> Result<InstallOutcome> {
+/// 慢路径(无锁):克隆仓库 → 定位 skill → 复制进安装仓库并登记。
+fn download_skill_from_github(
+    owner_repo: &str,
+    skill_id: &str,
+    root: &Path,
+) -> Result<InstallOutcome> {
     validate_owner_repo(owner_repo)?;
     validate_skill_id(skill_id)?;
 
@@ -749,11 +968,43 @@ fn download_skill_from_github(owner_repo: &str, skill_id: &str) -> Result<Instal
     // clone_repo 失败时自带清理;成功后这里保证临时仓库被删。
     let result = (|| {
         let url = format!("https://github.com/{owner_repo}.git");
-        crate::sources::clone_repo(&url, &tmp, None).with_context(|| format!("克隆 {url} 失败"))?;
+        // 市场技能通常在仓库的常见布局里。先只稀疏检出这些候选目录，
+        // 避免为一个 skill 克隆整个 monorepo（以及其中的 LFS 媒体）。
+        let candidates = vec![
+            skill_id.to_string(),
+            format!("skills/{skill_id}"),
+            format!(".agents/skills/{skill_id}"),
+            format!(".claude/skills/{skill_id}"),
+        ];
+        let src_dir = match crate::sources::clone_repo_sparse(&url, &tmp, &candidates) {
+            Ok(_) => match find_skill_dir(&tmp, skill_id) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    // 不是常见布局：把完整工作区取回来，再走原来的递归查找。
+                    log::info!("market: sparse checkout missed {skill_id}, widening: {e:#}");
+                    crate::sources::sparse_checkout_disable(&tmp)
+                        .with_context(|| format!("展开稀疏检出失败 {}", tmp.display()))?;
+                    find_skill_dir(&tmp, skill_id)?
+                }
+            },
+            Err(e) => {
+                // 老版本 git 或服务端不支持 partial clone：退回完整浅克隆。
+                log::warn!("market: sparse clone unavailable for {url}, falling back: {e:#}");
+                crate::sources::clone_repo(&url, &tmp, None)
+                    .with_context(|| format!("克隆 {url} 失败"))?;
+                find_skill_dir(&tmp, skill_id)?
+            }
+        };
         let commit = crate::sources::head_commit(&tmp).ok();
 
-        let src_dir = find_skill_dir(&tmp, skill_id)?;
-        install_from_dir(&src_dir, PROVIDER_SKILLSSH, owner_repo, skill_id, commit)
+        install_from_dir(
+            &src_dir,
+            PROVIDER_SKILLSSH,
+            owner_repo,
+            skill_id,
+            commit,
+            root,
+        )
     })();
     let _ = std::fs::remove_dir_all(&tmp);
     result
@@ -761,7 +1012,13 @@ fn download_skill_from_github(owner_repo: &str, skill_id: &str) -> Result<Instal
 
 /// zip 下载安装路径(SkillHub / ClawHub):curl -L 下载 → 安全解压 → 定位 →
 /// 落库。SkillHub 的下载是 302 到 COS,curl --location 跟随。
-fn install_zip_skill(provider: &str, source: &str, skill_id: &str, url: &str) -> Result<InstallOutcome> {
+fn install_zip_skill(
+    provider: &str,
+    source: &str,
+    skill_id: &str,
+    url: &str,
+    root: &Path,
+) -> Result<InstallOutcome> {
     let repos = repos_dir()?;
     std::fs::create_dir_all(&repos)?;
     let zip_path = repos.join(format!("market-{}.zip", Uuid::new_v4()));
@@ -782,35 +1039,13 @@ fn install_zip_skill(provider: &str, source: &str, skill_id: &str, url: &str) ->
         } else {
             find_skill_dir(&dest, skill_id)?
         };
-        let installed = install_from_dir(
-            &skill_dir,
-            provider,
-            source,
-            skill_id,
-            None,
-        );
-        // 清理解压目录(dest 可能被 collapse_single_root 降了一层,从 uuid 层删)。
-        let _ = std::fs::remove_dir_all(cleanup_extract_root(&dest));
+        let installed = install_from_dir(&skill_dir, provider, source, skill_id, None, root);
+        // 清理解压目录(使用 extract_root 精确删除本次的 <uuid> 目录，避免误删 repos/zips/)。
+        let _ = std::fs::remove_dir_all(&outcome.extract_root);
         installed
     })();
     let _ = std::fs::remove_file(&zip_path);
     result
-}
-
-/// 解压落在 repos/zips/<uuid>[/<sub>],清理时回到 <uuid> 层删干净。
-fn cleanup_extract_root(dest: &Path) -> PathBuf {
-    if dest
-        .file_name()
-        .map(|n| n == "zips")
-        .unwrap_or(false)
-    {
-        return dest.to_path_buf();
-    }
-    match dest.parent() {
-        Some(p) if p.file_name().map(|n| n == "zips").unwrap_or(false) => p.to_path_buf(),
-        Some(p) => p.to_path_buf(),
-        None => dest.to_path_buf(),
-    }
 }
 
 /// 准备一个用于 git 克隆的临时目录(market-<uuid>)。
@@ -822,7 +1057,7 @@ fn prepare_repos_tmp() -> Result<PathBuf> {
     Ok(repos.join(format!("market-{}", Uuid::new_v4())))
 }
 
-/// 公共落库尾巴:市场根目录下的命名/冲突判定 → 复制 → 登记。
+/// 公共落库尾巴:安装仓库下的命名/冲突判定 → 复制 → 登记。
 /// 返回的 outcome.source_id 为空,由命令层注册来源后回填。
 fn install_from_dir(
     src_dir: &Path,
@@ -830,9 +1065,13 @@ fn install_from_dir(
     source: &str,
     skill_id: &str,
     commit: Option<String>,
+    root: &Path,
 ) -> Result<InstallOutcome> {
-    let root = market_root()?;
-    std::fs::create_dir_all(&root)?;
+    // 只锁落库这一步；网络下载/克隆在锁外，可以并行。
+    let _guard = INSTALL_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::fs::create_dir_all(root)?;
 
     let fm_name = frontmatter_name(&src_dir.join("SKILL.md")).unwrap_or_default();
     let skill_name = if fm_name.is_empty() {
@@ -854,7 +1093,7 @@ fn install_from_dir(
         // 同一来源的同一技能 = 重装/更新,覆盖;其余一律换名并存,
         // 绝不覆盖来历不明的目录(与软链所有权保护同一原则)。
         let same_origin = registry
-            .get(&dir_name)
+            .get(&registry_key(root, &dir_name))
             .map(|r| {
                 let rp = if r.provider.is_empty() {
                     PROVIDER_SKILLSSH
@@ -884,11 +1123,12 @@ fn install_from_dir(
 
     let mut registry = registry;
     registry.insert(
-        dir_name.clone(),
+        registry_key(root, &dir_name),
         MarketRecord {
             provider: provider.to_string(),
             source: source.to_string(),
             skill_id: skill_id.to_string(),
+            root: root.to_string_lossy().to_string(),
             dir: dir_name.clone(),
             commit,
             installed_at: Utc::now().to_rfc3339(),
@@ -906,21 +1146,42 @@ fn install_from_dir(
     })
 }
 
-/// 在 market 根目录下找到(或创建)常驻本地来源「Skill 市场」。
-/// 返回 (来源, 是否新建)。调用方持有写锁。
-pub fn ensure_market_source(store: &mut PersistedState) -> Result<(Source, bool)> {
-    let location = market_root()?.display().to_string();
+/// 解析市场安装目标。空 id = 中央仓库；选中的本地来源不存在时报错，
+/// 不静默回落到别的仓库（否则技能会装到用户没选的地方）。
+pub fn resolve_market_target(state: &PersistedState) -> Result<(PathBuf, bool), String> {
+    let id = state.ui.market_target_source_id.trim();
+    if !id.is_empty() {
+        let source = state
+            .sources
+            .iter()
+            .find(|s| s.kind == SourceKind::Local && s.id.to_string() == id)
+            .ok_or_else(|| "市场安装仓库已不存在，请在设置中重新选择".to_string())?;
+        return Ok((PathBuf::from(&source.location), false));
+    }
+    let vault = crate::discover::effective_vault_dir(&state.ui.vault_path)
+        .ok_or_else(|| "无法确定主目录".to_string())?;
+    Ok((vault, true))
+}
+
+/// 确保安装目标目录对应一个本地来源；返回 (来源, 是否新建)。
+/// 中央仓库沿用「中央仓库」命名，与收编/导入路径共用同一个来源。
+/// 调用方持有写锁。
+pub fn ensure_market_target_source(
+    store: &mut PersistedState,
+    root: &Path,
+    is_vault: bool,
+) -> Result<(Source, bool)> {
     if let Some(s) = store
         .sources
         .iter()
-        .find(|s| s.kind == SourceKind::Local && s.location == location)
+        .find(|s| s.kind == SourceKind::Local && Path::new(&s.location) == root)
     {
         return Ok((s.clone(), false));
     }
     let src = crate::sources::add_local(
         store,
-        "Skill 市场".to_string(),
-        location,
+        if is_vault { "中央仓库" } else { "本地仓库" }.to_string(),
+        root.to_string_lossy().to_string(),
         SourceMode::Flat,
         Vec::new(),
     )?;
@@ -1036,20 +1297,43 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
 /// 搜索市场技能(provider = skillssh | clawhub | skillhub;空词由前端控制
-/// 走榜单,这里兜底报错)。
-#[tauri::command]
+/// 走榜单,这里兜底报错)。搜索走网络,放到线程池,避免阻塞主线程。
+#[tauri::command(async)]
 pub fn market_search(
     provider: String,
     query: String,
-    limit: Option<usize>,
-) -> Result<Vec<MarketEntry>, String> {
-    search(&provider, &query, limit.unwrap_or(30)).map_err(|e| e.to_string())
+    page: Option<usize>,
+    page_size: Option<usize>,
+    force_refresh: Option<bool>,
+) -> Result<MarketPage, String> {
+    search(
+        &provider,
+        &query,
+        page.unwrap_or(1),
+        page_size.unwrap_or(30),
+        force_refresh.unwrap_or(false),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// 榜单:board 仅对 skillssh 有区分 = "all" | "trending" | "hot"。
-#[tauri::command]
-pub fn market_leaderboard(provider: String, board: String) -> Result<Vec<MarketEntry>, String> {
-    leaderboard(&provider, &board).map_err(|e| e.to_string())
+/// 可能走网络,同样放到线程池。
+#[tauri::command(async)]
+pub fn market_leaderboard(
+    provider: String,
+    board: String,
+    page: Option<usize>,
+    page_size: Option<usize>,
+    force_refresh: Option<bool>,
+) -> Result<MarketPage, String> {
+    leaderboard(
+        &provider,
+        &board,
+        page.unwrap_or(1),
+        page_size.unwrap_or(30),
+        force_refresh.unwrap_or(false),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// 已装市场技能的登记表(前端用来标记"已安装")。
@@ -1058,9 +1342,82 @@ pub fn market_registry() -> Result<Vec<MarketRecord>, String> {
     Ok(registry_list())
 }
 
-/// 从市场安装一个 skill:下载(克隆/zip)→ 复制进 market 目录 → 注册常驻
-/// 来源 → 后台扫描。同步命令(跑在线程池,不卡 UI),网络操作受超时约束。
+/// 市场安装目标的展示信息（设置页/市场页提示用）。
+#[derive(Debug, Clone, Serialize)]
+pub struct MarketTargetInfo {
+    /// 空串 = 中央仓库。
+    pub source_id: String,
+    pub name: String,
+    pub path: String,
+    /// false = 配置的来源已被删除，下一次安装会报错，等用户在设置里重选。
+    pub valid: bool,
+}
+
 #[tauri::command]
+pub fn get_market_target(
+    state: State<'_, Arc<AppState>>,
+) -> Result<MarketTargetInfo, String> {
+    let snap = state.snapshot();
+    let id = snap.ui.market_target_source_id.trim().to_string();
+    if id.is_empty() {
+        let vault = crate::discover::effective_vault_dir(&snap.ui.vault_path)
+            .ok_or_else(|| "无法确定主目录".to_string())?;
+        return Ok(MarketTargetInfo {
+            source_id: String::new(),
+            name: "中央仓库".to_string(),
+            path: vault.to_string_lossy().to_string(),
+            valid: true,
+        });
+    }
+    match snap
+        .sources
+        .iter()
+        .find(|s| s.kind == SourceKind::Local && s.id.to_string() == id)
+    {
+        Some(src) => Ok(MarketTargetInfo {
+            source_id: id,
+            name: src.name.clone(),
+            path: src.location.clone(),
+            valid: true,
+        }),
+        None => Ok(MarketTargetInfo {
+            source_id: id,
+            name: "所选仓库已不存在".to_string(),
+            path: String::new(),
+            valid: false,
+        }),
+    }
+}
+
+/// 切换市场安装仓库。空串 = 中央仓库；非空必须是已注册的本地来源。
+#[tauri::command]
+pub fn set_market_target(
+    source_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let trimmed = source_id.trim().to_string();
+    if !trimmed.is_empty() {
+        let guard = state.inner.read();
+        let src = guard
+            .sources
+            .iter()
+            .find(|s| s.kind == SourceKind::Local && s.id.to_string() == trimmed)
+            .ok_or_else(|| "请选择一个已注册的本地仓库".to_string())?;
+        if !Path::new(&src.location).is_dir() {
+            return Err(format!("仓库目录不存在：{}", src.location));
+        }
+    }
+    {
+        let mut guard = state.inner.write();
+        guard.ui.market_target_source_id = trimmed;
+    }
+    state.save().map_err(|e| e.to_string())
+}
+
+/// 从市场安装一个 skill:下载(克隆/zip)→ 复制进设置中的安装仓库 → 复用/注册
+/// 对应来源 → 后台扫描。下载/克隆是阻塞 IO,用 `command(async)` 放到线程池,
+/// 主线程只负责转圈和收结果;网络操作仍受超时约束。
+#[tauri::command(async)]
 pub fn install_market_skill(
     provider: String,
     source: String,
@@ -1068,32 +1425,36 @@ pub fn install_market_skill(
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
 ) -> Result<InstallOutcome, String> {
-    // ① 慢路径无锁:下载/克隆 + 复制落盘 + 写登记表。
-    let mut outcome = install_skill(&provider, &source, &skill_id).map_err(|e| e.to_string())?;
+    // ① 解析安装目标(默认中央仓库)。
+    let (root, is_vault) = {
+        let snap = state.snapshot();
+        resolve_market_target(&snap)?
+    };
 
-    // ② 短写锁:注册(或复用)市场来源;重装路径顺带把隐藏记录清掉,
+    // ② 慢路径无锁:下载/克隆 + 复制落盘 + 写登记表。
+    let mut outcome =
+        install_skill(&provider, &source, &skill_id, &root).map_err(|e| e.to_string())?;
+
+    // ③ 短写锁:复用/注册目标来源;重装路径顺带把隐藏记录清掉,
     // 否则重装同路径的 skill 会被扫描器当作"用户已删除"而隐藏。
-    let (src, newly_added) = {
+    let src = {
         let mut guard = state.inner.write();
-        let (src, newly) = ensure_market_source(&mut guard).map_err(|e| e.to_string())?;
+        let (src, _) = ensure_market_target_source(&mut guard, &root, is_vault)
+            .map_err(|e| e.to_string())?;
         if outcome.replaced {
             guard
                 .hidden_skills
                 .remove(&format!("{}:{}", src.id, outcome.dir_name));
         }
-        (src, newly)
+        src
     };
     outcome.source_id = src.id.to_string();
     state.save().map_err(|e| e.to_string())?;
 
-    // ③ 新建来源时挂 watcher(与 add_local_source 一致,market 目录变化自动重扫)。
-    if newly_added {
-        if let Ok(root) = market_root() {
-            crate::watcher::watch(app.clone(), src.id, root);
-        }
-    }
+    // ④ 挂 watcher(按来源 id 幂等):目标仓库后续变化自动重扫。
+    crate::watcher::watch(app.clone(), src.id, root);
 
-    // ④ 后台扫描 + 事件(前端已监听 source-scanned 刷新)。
+    // ⑤ 后台扫描 + 事件(前端已监听 source-scanned 刷新)。
     let state2 = state.inner().clone();
     let app2 = app.clone();
     let sid = src.id;
@@ -1223,13 +1584,15 @@ mod tests {
     #[test]
     fn registry_roundtrip() {
         // 不碰真实应用数据目录：仅验证 serde 往返。
+        let root = Path::new("/tmp/vault");
         let mut reg = BTreeMap::new();
         reg.insert(
-            "pdf".to_string(),
+            registry_key(root, "pdf"),
             MarketRecord {
                 provider: PROVIDER_SKILLHUB.into(),
                 source: String::new(),
                 skill_id: "pdf".into(),
+                root: root.to_string_lossy().to_string(),
                 dir: "pdf".into(),
                 commit: Some("abc".into()),
                 installed_at: Utc::now().to_rfc3339(),
@@ -1237,14 +1600,47 @@ mod tests {
         );
         let bytes = serde_json::to_vec_pretty(&reg).unwrap();
         let back: BTreeMap<String, MarketRecord> = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(back["pdf"].provider, PROVIDER_SKILLHUB);
-        // 旧格式(无 provider 字段)应缺省为 skillssh。
+        assert_eq!(back["/tmp/vault|pdf"].provider, PROVIDER_SKILLHUB);
+        // 旧格式(无 provider/root 字段)应缺省为 skillssh + 空根。
         let old = serde_json::json!({
             "source": "anthropics/skills", "skill_id": "pdf", "dir": "pdf",
             "commit": null, "installed_at": "2026-01-01T00:00:00Z"
         });
         let legacy: MarketRecord = serde_json::from_value(old).unwrap();
         assert_eq!(legacy.provider, PROVIDER_SKILLSSH);
+        assert!(legacy.root.is_empty(), "旧记录 root 读入时为空，由 read_registry 补旧根");
+    }
+
+    #[test]
+    fn market_target_resolves_vault_by_default_and_rejects_missing_source() {
+        let mut st = PersistedState::current();
+        let tmp = unique_test_dir();
+        st.ui.vault_path = tmp.join("vault").to_string_lossy().to_string();
+        let (root, is_vault) = resolve_market_target(&st).unwrap();
+        assert!(is_vault);
+        assert_eq!(root, tmp.join("vault"));
+
+        // 指向已不存在的来源：报错而不是偷偷装回中央仓库。
+        st.ui.market_target_source_id = "missing-id".to_string();
+        assert!(resolve_market_target(&st).is_err());
+
+        // 选中一个已注册本地来源：用它的目录。
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let src = crate::sources::add_local(
+            &mut st,
+            "my-repo".to_string(),
+            repo.to_string_lossy().to_string(),
+            SourceMode::Flat,
+            Vec::new(),
+        )
+        .unwrap();
+        st.ui.market_target_source_id = src.id.to_string();
+        let (root, is_vault) = resolve_market_target(&st).unwrap();
+        assert!(!is_vault);
+        assert_eq!(root, repo);
+
+        std::fs::remove_dir_all(tmp).ok();
     }
 
     #[test]
@@ -1272,6 +1668,39 @@ mod tests {
             "native":{"skill":{"summary":"来自 native 的简介"}}}]}"#;
         let resp: ClawhubTrendingResp = serde_json::from_str(trending).unwrap();
         assert_eq!(resp.items[0].summary_text(), "来自 native 的简介");
+    }
+
+    #[test]
+    fn slice_page_handles_bounds_and_partial_last_page() {
+        let items: Vec<MarketEntry> = (1..=65)
+            .map(|i| make_entry(PROVIDER_SKILLSSH, &format!("s{i}"), &format!("Skill {i}"), "org/repo", i as u64, "", false))
+            .collect();
+
+        let p1 = slice_page(&items, 1, 30);
+        assert_eq!(p1.page, 1);
+        assert_eq!(p1.page_size, 30);
+        assert_eq!(p1.total, 65);
+        assert!(p1.has_more);
+        assert_eq!(p1.entries.len(), 30);
+        assert_eq!(p1.entries[0].skill_id, "s1");
+
+        let p3 = slice_page(&items, 3, 30);
+        assert_eq!(p3.page, 3);
+        assert_eq!(p3.entries.len(), 5);
+        assert!(!p3.has_more);
+        assert_eq!(p3.entries[0].skill_id, "s61");
+
+        // 超出最大页码时回落到最后一页
+        let clamped = slice_page(&items, 99, 30);
+        assert_eq!(clamped.page, 3);
+        assert_eq!(clamped.entries.len(), 5);
+
+        // 空列表安全返回第 1 页
+        let empty = slice_page(&[], 2, 30);
+        assert_eq!(empty.page, 1);
+        assert_eq!(empty.total, 0);
+        assert!(!empty.has_more);
+        assert!(empty.entries.is_empty());
     }
 
     #[test]
@@ -1303,7 +1732,7 @@ mod tests {
     }
 
     /// 端到端真装(skills.sh 路径,需网络):沙盒 HOME 下克隆
-    /// vercel-labs/skills、定位 find-skills、复制进 market 目录、登记、
+    /// vercel-labs/skills、定位 find-skills、复制进安装仓库、登记、
     /// 并按来源扫描出该 skill。
     /// 手动运行:`cargo test --lib market::tests::live_install_skillssh -- --ignored --test-threads 1`
     #[test]
@@ -1312,27 +1741,24 @@ mod tests {
         let sandbox = unique_test_dir();
         std::env::set_var("HOME", &sandbox);
 
-        let outcome = install_skill(PROVIDER_SKILLSSH, "vercel-labs/skills", "find-skills")
+        let root = legacy_market_root().unwrap();
+        let outcome = install_skill(PROVIDER_SKILLSSH, "vercel-labs/skills", "find-skills", &root)
             .expect("安装失败");
         assert!(!outcome.replaced);
         assert!(outcome.files > 0);
         assert!(
-            market_root()
-                .unwrap()
-                .join(&outcome.dir_name)
-                .join("SKILL.md")
-                .is_file(),
+            root.join(&outcome.dir_name).join("SKILL.md").is_file(),
             "SKILL.md 应已落盘"
         );
 
         let mut store = PersistedState::current();
-        let (src, newly) = ensure_market_source(&mut store).unwrap();
-        assert!(newly, "首次安装应新建「Skill 市场」来源");
+        let (src, newly) = ensure_market_target_source(&mut store, &root, false).unwrap();
+        assert!(newly, "首次安装应新建安装仓库来源");
         // 再走一遍 ensure 应复用同一来源。
-        let (again, newly2) = ensure_market_source(&mut store).unwrap();
+        let (again, newly2) = ensure_market_target_source(&mut store, &root, false).unwrap();
         assert!(!newly2 && again.id == src.id);
 
-        let skills = crate::scanner::scan(&src, &market_root().unwrap(), std::path::Path::new("/nonexistent-vault")).unwrap();
+        let skills = crate::scanner::scan(&src, &root, std::path::Path::new("/nonexistent-vault")).unwrap();
         assert!(
             skills.iter().any(|s| s.name == outcome.name),
             "扫描结果应包含刚装的 skill,实际: {:?}",
@@ -1340,7 +1766,34 @@ mod tests {
         );
 
         let reg = read_registry().unwrap();
-        assert_eq!(reg[&outcome.dir_name].provider, PROVIDER_SKILLSSH);
+        assert_eq!(reg[&registry_key(&root, &outcome.dir_name)].provider, PROVIDER_SKILLSSH);
+
+        std::fs::remove_dir_all(sandbox).ok();
+    }
+
+    /// 大 monorepo 的稀疏安装(需网络):hyperframes-cli 住在
+    /// heygen-com/hyperframes(整树 ~317MB)的 skills/ 下。稀疏检出只取
+    /// 候选目录,安装应能在几秒内完成,而不是克隆整个仓库。
+    /// 手动运行:`cargo test --lib market::tests::live_install_hyperframes_sparse -- --ignored --test-threads 1`
+    #[test]
+    #[ignore]
+    fn live_install_hyperframes_sparse() {
+        let sandbox = unique_test_dir();
+        std::env::set_var("HOME", &sandbox);
+        let root = legacy_market_root().unwrap();
+
+        let outcome = install_skill(
+            PROVIDER_SKILLSSH,
+            "heygen-com/hyperframes",
+            "hyperframes-cli",
+            &root,
+        )
+        .expect("hyperframes-cli 安装失败");
+        assert!(outcome.files > 0);
+        assert!(
+            root.join(&outcome.dir_name).join("SKILL.md").is_file(),
+            "SKILL.md 应已落盘"
+        );
 
         std::fs::remove_dir_all(sandbox).ok();
     }
@@ -1352,27 +1805,24 @@ mod tests {
     fn live_install_skillhub_zip() {
         let sandbox = unique_test_dir();
         std::env::set_var("HOME", &sandbox);
+        let root = legacy_market_root().unwrap();
 
         // 真实搜索一把拿个确定存在的 slug(pdf 生态里有名有姓的)。
-        let entries = search(PROVIDER_SKILLHUB, "pdf", 5).expect("SkillHub 搜索失败");
-        assert!(!entries.is_empty(), "搜索应至少命中一条");
-        let entry = entries[0].clone();
+        let page = search(PROVIDER_SKILLHUB, "pdf", 1, 5, false).expect("SkillHub 搜索失败");
+        assert!(!page.entries.is_empty(), "搜索应至少命中一条");
+        let entry = page.entries[0].clone();
         assert_eq!(entry.provider, PROVIDER_SKILLHUB);
         assert_eq!(entry.id, entry_id(PROVIDER_SKILLHUB, "", &entry.skill_id));
 
-        let outcome = install_skill(PROVIDER_SKILLHUB, &entry.source, &entry.skill_id)
+        let outcome = install_skill(PROVIDER_SKILLHUB, &entry.source, &entry.skill_id, &root)
             .expect("SkillHub zip 安装失败");
         assert!(outcome.files > 0);
         assert!(
-            market_root()
-                .unwrap()
-                .join(&outcome.dir_name)
-                .join("SKILL.md")
-                .is_file(),
+            root.join(&outcome.dir_name).join("SKILL.md").is_file(),
             "SKILL.md 应已落盘"
         );
         let reg = read_registry().unwrap();
-        let rec = &reg[&outcome.dir_name];
+        let rec = &reg[&registry_key(&root, &outcome.dir_name)];
         assert_eq!(rec.provider, PROVIDER_SKILLHUB);
         // repos/zips 解压残留应清理干净
         let zips = repos_dir().unwrap().join("zips");
@@ -1389,17 +1839,18 @@ mod tests {
     fn live_install_clawhub_zip() {
         let sandbox = unique_test_dir();
         std::env::set_var("HOME", &sandbox);
+        let root = legacy_market_root().unwrap();
 
-        let entries = search(PROVIDER_CLAWHUB, "pdf", 5).expect("ClawHub 搜索失败");
-        assert!(!entries.is_empty(), "搜索应至少命中一条");
-        let entry = entries[0].clone();
+        let page = search(PROVIDER_CLAWHUB, "pdf", 1, 5, false).expect("ClawHub 搜索失败");
+        assert!(!page.entries.is_empty(), "搜索应至少命中一条");
+        let entry = page.entries[0].clone();
         assert!(!entry.source.is_empty(), "clawhub 条目应带作者 handle");
 
-        let outcome = install_skill(PROVIDER_CLAWHUB, &entry.source, &entry.skill_id)
+        let outcome = install_skill(PROVIDER_CLAWHUB, &entry.source, &entry.skill_id, &root)
             .expect("ClawHub zip 安装失败");
         assert!(outcome.files > 0);
         let reg = read_registry().unwrap();
-        assert_eq!(reg[&outcome.dir_name].provider, PROVIDER_CLAWHUB);
+        assert_eq!(reg[&registry_key(&root, &outcome.dir_name)].provider, PROVIDER_CLAWHUB);
         std::fs::remove_dir_all(sandbox).ok();
     }
 }

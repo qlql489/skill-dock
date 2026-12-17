@@ -362,6 +362,9 @@ mod tests {
             clone_error: None,
             mode: SourceMode::Flat,
             auto_sync_targets: vec![],
+            auto_synced: Default::default(),
+            git_remote: None,
+            git_branch: None,
         }
     }
 

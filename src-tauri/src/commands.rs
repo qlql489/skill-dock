@@ -2,7 +2,7 @@
 
 use crate::scanner;
 use crate::sources;
-use crate::state::{AgentTarget, AppState, CloneStatus, Installation, Skill, SkillGroup, Source, SourceKind, SourceMode};
+use crate::state::{AgentTarget, AppState, CloneStatus, Installation, PersistedState, Skill, SkillGroup, Source, SourceKind, SourceMode};
 use crate::symlinks::{self, ConflictPolicy};
 use crate::targets;
 use crate::updater;
@@ -139,8 +139,9 @@ fn parse_mode(mode: Option<String>) -> SourceMode {
     }
 }
 
-/// Retry the (failed) clone of an existing GitHub source. Resets the source
-/// to `Cloning` and kicks off a fresh background clone. Returns immediately.
+/// Retry the (failed) clone of an existing GitHub source. Self-heals legacy
+/// browser URLs (e.g. `/tree/main/...`), resets the source to `Cloning`, and
+/// kicks off a fresh background clone. Returns immediately.
 #[tauri::command]
 pub fn retry_clone_source(
     id: String,
@@ -150,24 +151,39 @@ pub fn retry_clone_source(
     let id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
     {
         let mut guard = state.inner.write();
-        let src = guard
-            .sources
-            .iter_mut()
-            .find(|s| s.id == id)
-            .ok_or_else(|| format!("source not found: {id}"))?;
-        if src.kind != SourceKind::Github {
-            return Err("only github sources can be re-cloned".to_string());
-        }
-        if src.clone_status == CloneStatus::Cloning {
-            return Err("clone already in progress".to_string());
-        }
-        src.clone_status = CloneStatus::Cloning;
-        src.clone_error = None;
+        sources::prepare_retry_clone(&mut guard, id).map_err(|e| e.to_string())?;
     }
     state.save().map_err(|e| e.to_string())?;
     log::info!("retry_clone_source: re-cloning source={id}");
     spawn_clone(state.inner().clone(), app.clone(), id);
     Ok(())
+}
+
+/// Update an existing GitHub source's URL / branch / display name and kick off
+/// a fresh background clone. Intended for fixing broken URLs on failed sources
+/// without forcing the user to delete and re-add.
+#[tauri::command]
+pub fn update_github_source(
+    id: String,
+    url: String,
+    branch: Option<String>,
+    name: Option<String>,
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<Source, String> {
+    let id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+    log::info!("update_github_source: id={id} url={url:?} branch={branch:?} name={name:?}");
+    let src = {
+        let mut guard = state.inner.write();
+        sources::update_github(&mut guard, id, url, branch, name).map_err(|e| {
+            log::error!("update_github_source failed: {e:#}");
+            e.to_string()
+        })?
+    };
+    state.save().map_err(|e| e.to_string())?;
+    log::info!("update_github_source: updated {id} -> {} — scheduling background clone", src.location);
+    spawn_clone(state.inner().clone(), app.clone(), id);
+    Ok(src)
 }
 
 #[tauri::command]
@@ -394,58 +410,49 @@ pub fn run_scan_blocking(app: &AppHandle, state: &AppState, id: Uuid, trigger: S
         log::error!("scan thread: save failed for source={id}: {e:#}");
     }
 
-    // Phase 5: auto-sync. Read targets + skill list under a short read lock,
-    // then install under a short write lock. `save()` below would deadlock
-    // under a live write guard, so the guard is dropped first.
-    let auto_targets = {
-        let guard = state.inner.read();
-        guard
-            .sources
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.auto_sync_targets.clone())
-            .unwrap_or_default()
-    };
-    if auto_targets.is_empty() {
-        return;
-    }
-
-    let skills: Vec<Skill> = {
-        let guard = state.inner.read();
-        guard
-            .skills
-            .values()
-            .filter(|s| s.source_id == id)
-            .cloned()
-            .collect()
-    };
-
+    // Phase 5: incremental auto-sync. Only skills that are neither installed
+    // to a target nor handled by an earlier scan get linked; everything else
+    // is left strictly alone (see `plan_auto_sync`). The plan and the installs
+    // share one short write lock; `save()` below needs the guard dropped.
     let mut installed = 0usize;
     let mut failed: Vec<String> = Vec::new();
-    {
+    let state_touched = {
         let mut guard = state.inner.write();
-        for tid in &auto_targets {
-            for skill in &skills {
-                match symlinks::install(&mut guard, skill, tid, ConflictPolicy::Fail) {
-                    Ok(_) => installed += 1,
-                    Err(e) => {
-                        log::warn!(
-                            "scan auto-sync: source={id} skill={} target={tid}: {e:#}",
-                            skill.name
-                        );
-                        failed.push(format!("{}: {e}", skill.name));
-                    }
+        let (plan, watermark_changed) = plan_auto_sync(&mut guard, id);
+        let mut installed_any = false;
+        for (tid, skill) in plan {
+            match symlinks::install(&mut guard, &skill, &tid, ConflictPolicy::Fail) {
+                Ok(_) => {
+                    installed += 1;
+                    installed_any = true;
+                    mark_auto_synced(&mut guard, id, &tid, &skill.id);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "scan auto-sync: source={id} skill={} target={tid}: {e:#}",
+                        skill.name
+                    );
+                    failed.push(format!("{}: {e}", skill.name));
                 }
             }
         }
-    } // release write lock before save
+        watermark_changed || installed_any
+    }; // release write lock before save
 
-    if let Err(e) = state.save() {
-        log::error!("scan auto-sync: save failed for source={id}: {e:#}");
+    if state_touched {
+        if let Err(e) = state.save() {
+            log::error!("scan auto-sync: save failed for source={id}: {e:#}");
+        }
+    }
+
+    // Nothing new and no failures: stay silent so a busy folder doesn't spam
+    // the UI with "已自动同步 0 个 skill" toasts on every file change.
+    if installed == 0 && failed.is_empty() {
+        return;
     }
 
     log::info!(
-        "scan auto-sync: source={id} — {installed} installed, {} failed",
+        "scan auto-sync: source={id} — {installed} new install(s), {} failed",
         failed.len()
     );
 
@@ -459,20 +466,91 @@ pub fn run_scan_blocking(app: &AppHandle, state: &AppState, id: Uuid, trigger: S
     );
 }
 
-#[tauri::command]
+/// Compute the incremental auto-sync plan and backfill the watermark for
+/// skills already installed to a target.
+///
+/// A skill is planned for install only when it is neither in the installation
+/// ledger for that target nor recorded in `Source::auto_synced`. Skills found
+/// already installed are only recorded in the watermark — never re-linked and
+/// never repaired — so a manual uninstall is respected instead of being undone
+/// by the next scan.
+///
+/// Returns `(plan, watermark_changed)`.
+fn plan_auto_sync(guard: &mut PersistedState, id: Uuid) -> (Vec<(String, Skill)>, bool) {
+    let targets = match guard.sources.iter().find(|s| s.id == id) {
+        Some(s) if !s.auto_sync_targets.is_empty() => s.auto_sync_targets.clone(),
+        _ => return (Vec::new(), false),
+    };
+    let skills: Vec<Skill> = guard
+        .skills
+        .values()
+        .filter(|s| s.source_id == id)
+        .cloned()
+        .collect();
+    let installed: std::collections::HashSet<(String, String)> = guard
+        .installations
+        .iter()
+        .map(|i| (i.skill_id.clone(), i.target_id.clone()))
+        .collect();
+    // 安装位口径：共享目录节点接管关联 Agent 的落点，台账也记在节点名下。
+    let effective: Vec<(String, String)> = targets
+        .iter()
+        .map(|tid| (tid.clone(), symlinks::resolve_link_id(guard, tid)))
+        .collect();
+
+    let mut plan = Vec::new();
+    let mut changed = false;
+    if let Some(src) = guard.sources.iter_mut().find(|s| s.id == id) {
+        for (tid, eff) in effective {
+            let handled = src.auto_synced.entry(tid.clone()).or_default();
+            for skill in &skills {
+                if handled.iter().any(|sid| sid == &skill.id) {
+                    continue;
+                }
+                if installed.contains(&(skill.id.clone(), eff.clone())) {
+                    handled.push(skill.id.clone());
+                    changed = true;
+                    continue;
+                }
+                plan.push((tid.clone(), skill.clone()));
+            }
+        }
+    }
+    (plan, changed)
+}
+
+/// Record that auto-sync has handled `skill_id` for `target_id`, so later
+/// scans skip it even if the user removes the link by hand.
+fn mark_auto_synced(state: &mut PersistedState, id: Uuid, target_id: &str, skill_id: &str) {
+    if let Some(src) = state.sources.iter_mut().find(|s| s.id == id) {
+        let handled = src.auto_synced.entry(target_id.to_string()).or_default();
+        if !handled.iter().any(|sid| sid == skill_id) {
+            handled.push(skill_id.to_string());
+        }
+    }
+}
+
+#[tauri::command(async)]
 pub fn remove_source(
     id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
     let id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-    {
+    let clone_path = {
         let mut guard = state.inner.write();
-        sources::remove_source(&mut guard, id).map_err(|e| e.to_string())?;
-    } // release write lock before save
+        sources::remove_source(&mut guard, id).map_err(|e| e.to_string())?
+    }; // release write lock before save
     // Drop any filesystem watcher for this source so we don't rescan a
     // deleted folder.
     crate::watcher::unwatch(id);
     state.save().map_err(|e| e.to_string())?;
+    // 删克隆目录放到锁外：大仓库的 remove_dir_all 可能要几秒，不能挡住
+    // 其他需要状态锁的命令。
+    if let Some(path) = clone_path {
+        if path.exists() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
     Ok(())
 }
 
@@ -589,7 +667,7 @@ pub struct TargetSkillEntry {
 /// Discover every directory/symlink currently present in every configured
 /// target. This is deliberately read-only: it snapshots in-memory state and
 /// only reads target directories; it does not reconcile or mutate records.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn discover_existing_skills(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<TargetSkillEntry>, String> {
@@ -606,7 +684,7 @@ pub fn discover_existing_skills(
 /// (which comes from source scans), this shows the raw filesystem reality of
 /// the agent's skills folder — including manually-created symlinks that
 /// SkillDock didn't install.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_target_skills(
     target_id: String,
     state: State<'_, Arc<AppState>>,
@@ -805,16 +883,88 @@ pub struct FileTreeNode {
     pub children: Vec<FileTreeNode>,
 }
 
-/// Recursively scan a directory and return its tree. Follows symlinks (so a
-/// symlinked skill dir shows its real contents). Skips dotfiles. Depth-limited
-/// to prevent runaway scans.
-#[tauri::command]
-pub fn read_skill_tree(root_path: String) -> Result<Vec<FileTreeNode>, String> {
-    let root = std::path::PathBuf::from(&root_path);
-    if !root.is_dir() {
+/// Validate that `root_path` is a real directory residing inside one of the
+/// application's registered skill boundaries (registered skill/source/vault/
+/// project/target directory, or an unmanaged symlink target inside a registered
+/// agent directory). Prevents arbitrary filesystem reads from the WebView.
+fn ensure_allowed_skill_root(state: &AppState, root_path: &str) -> Result<std::path::PathBuf, String> {
+    let root = std::path::PathBuf::from(root_path);
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("invalid root: {e}"))?;
+    if !canonical_root.is_dir() {
         return Err(format!("not a directory: {}", root_path));
     }
-    scan_tree_dir(&root, &root, 0).map_err(|e| e.to_string())
+
+    let snap = state.snapshot();
+    let mut allowed: Vec<std::path::PathBuf> = Vec::new();
+    for s in snap.skills.values() {
+        allowed.push(s.absolute_path.clone());
+    }
+    for src in &snap.sources {
+        match src.kind {
+            SourceKind::Local => allowed.push(std::path::PathBuf::from(&src.location)),
+            SourceKind::Github => {
+                if let Some(p) = &src.clone_path {
+                    allowed.push(p.clone());
+                }
+            }
+        }
+    }
+    if let Some(vault) = crate::discover::effective_vault_dir_for(&snap.ui.vault_path, &state.data_dir) {
+        allowed.push(vault);
+    }
+    for proj in &snap.projects {
+        allowed.push(proj.path.clone());
+    }
+    for target in &snap.targets {
+        allowed.extend(crate::targets::all_dirs(target));
+    }
+
+    for candidate in &allowed {
+        if let Ok(canon) = candidate.canonicalize() {
+            if canonical_root == canon || canonical_root.starts_with(&canon) {
+                return Ok(canonical_root);
+            }
+        }
+    }
+
+    // Also allow symlinked unmanaged skills discovered directly inside a registered target dir.
+    for target in &snap.targets {
+        for dir in crate::targets::all_dirs(target) {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let p = entry.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                    if meta.file_type().is_symlink() {
+                        if let Ok(resolved) = p.canonicalize() {
+                            if canonical_root == resolved || canonical_root.starts_with(&resolved) {
+                                return Ok(canonical_root);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err("access denied: root path is not a registered skill directory".to_string())
+}
+
+/// Recursively scan a directory and return its tree. Follows symlinks (so a
+/// symlinked skill dir shows its real contents). Skips dotfiles and symlinks
+/// whose canonical path escapes `root_path`. Depth-limited to prevent runaway scans.
+#[tauri::command(async)]
+pub fn read_skill_tree(
+    root_path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<FileTreeNode>, String> {
+    let canonical_root = ensure_allowed_skill_root(&state, &root_path)?;
+    scan_tree_dir(&canonical_root, &canonical_root, 0).map_err(|e| e.to_string())
 }
 
 /// Max recursion depth for the file tree. 5 is enough for typical skill
@@ -850,6 +1000,13 @@ fn scan_tree_dir(root: &std::path::Path, dir: &std::path::Path, depth: usize) ->
             continue;
         }
         let entry_path = entry.path();
+        if let Ok(canon) = entry_path.canonicalize() {
+            if !canon.starts_with(root) {
+                continue;
+            }
+        } else {
+            continue;
+        }
         // Use metadata (follows symlinks) to determine if it's a directory.
         let is_dir = std::fs::metadata(&entry_path).map(|m| m.is_dir()).unwrap_or(false);
         let relative = entry_path.strip_prefix(root).unwrap_or(&entry_path).to_string_lossy().replace('\\', "/");
@@ -871,11 +1028,15 @@ fn scan_tree_dir(root: &std::path::Path, dir: &std::path::Path, depth: usize) ->
 }
 
 /// Read a file's content. `root_path` is the skill directory; `file_path` is
-/// relative to it. Security-checked to ensure the file stays under root.
-#[tauri::command]
-pub fn read_skill_file(root_path: String, file_path: String) -> Result<String, String> {
-    let root = std::path::PathBuf::from(&root_path);
-    let canonical_root = root.canonicalize().map_err(|e| format!("invalid root: {e}"))?;
+/// relative to it. Security-checked to ensure `root_path` is registered and
+/// the resolved file stays under root.
+#[tauri::command(async)]
+pub fn read_skill_file(
+    root_path: String,
+    file_path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let canonical_root = ensure_allowed_skill_root(&state, &root_path)?;
     let target = canonical_root.join(&file_path);
     let canonical_target = target.canonicalize().map_err(|e| format!("invalid path: {e}"))?;
     if !canonical_target.starts_with(&canonical_root) {
@@ -938,7 +1099,7 @@ pub struct UpdateTargetRequest {
     pub tag: Option<Option<String>>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_target(req: UpdateTargetRequest, state: State<'_, Arc<AppState>>) -> Result<targets::UpdateOutcome, String> {
     let outcome = {
         let mut guard = state.inner.write();
@@ -959,7 +1120,7 @@ pub fn update_target(req: UpdateTargetRequest, state: State<'_, Arc<AppState>>) 
 }
 
 /// 内置 Agent 的默认目录一键重置（软链随迁移）。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reset_target_dir(id: String, state: State<'_, Arc<AppState>>) -> Result<targets::UpdateOutcome, String> {
     let outcome = {
         let mut guard = state.inner.write();
@@ -1065,7 +1226,7 @@ pub struct DeleteSkillRequest {
     pub skill_id: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_skill(
     req: DeleteSkillRequest,
     state: State<'_, Arc<AppState>>,
@@ -1118,7 +1279,7 @@ pub struct GroupInstallResult {
     pub failed: Vec<String>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn install_source_group(
     req: GroupTargetRequest,
     state: State<'_, Arc<AppState>>,
@@ -1149,9 +1310,319 @@ pub fn install_source_group(
     Ok(GroupInstallResult { installed, failed })
 }
 
+// ---------------------------------------------------------------------------
+// 跨 Agent 复制安装：把来源 Agent 的全部托管技能预检/安装到其他 Agent。
+// 复用 symlinks::slot_verdict 预检，冲突项由前端逐项决策（跳过/替换），
+// 替换真实目录时先 rename_to_backup，绝不删除用户内容。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct CopySkillLite {
+    pub id: String,
+    pub name: String,
+}
+
+/// One (skill × target) preflight cell. `action`:
+/// install | skip_installed | repair | conflict
+#[derive(Debug, Serialize)]
+pub struct CopyPlanItem {
+    pub skill_id: String,
+    pub skill_name: String,
+    pub action: String,
+    /// conflict 时: foreign_symlink | real_dir | real_file；其余为空串。
+    pub conflict_kind: String,
+    /// conflict 时: 被占用的安装位路径。
+    pub conflict_path: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CopyPlanTarget {
+    pub target_id: String,
+    pub target_name: String,
+    /// 解析后与来源同一安装位（含关联同一共享节点）→ 整组跳过。
+    pub same_dest: bool,
+    /// 目标（或其关联共享节点）未启用等原因，整组不可装。
+    pub blocked: bool,
+    pub blocked_reason: String,
+    pub items: Vec<CopyPlanItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CopyPlan {
+    pub from_target_id: String,
+    pub from_name: String,
+    /// 来源 Agent 的托管技能清单（台账口径，已按名排序）。
+    pub skills: Vec<CopySkillLite>,
+    pub targets: Vec<CopyPlanTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CopyPlanRequest {
+    pub from_target_id: String,
+    pub to_target_ids: Vec<String>,
+}
+
+/// 来源 Agent 的托管技能集合 = 台账中记在解析后安装位名下的全部 skill
+/// （关联 Agent 的安装位解析到共享节点，见 symlinks::resolve_link_id）。
+fn managed_skills_of(guard: &PersistedState, effective_target_id: &str) -> Vec<Skill> {
+    let mut skills: Vec<Skill> = guard
+        .installations
+        .iter()
+        .filter(|i| i.target_id == effective_target_id)
+        .filter_map(|i| guard.skills.get(&i.skill_id).cloned())
+        .collect();
+    skills.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    skills.dedup_by(|a, b| a.id == b.id);
+    skills
+}
+
+/// 目标安装位是否整体不可用（未启用 / 共享节点未启用 / 共享节点撞中央仓库）。
+/// 与 symlinks::install 的守卫同一口径，提前到预检阶段给用户看。
+fn copy_block_reason(guard: &PersistedState, target_id: &str, effective_id: &str) -> String {
+    let Some(t) = guard.targets.iter().find(|t| t.id == target_id) else {
+        return "目标不存在".into();
+    };
+    if !t.enabled {
+        return format!("目标「{}」未启用", t.name);
+    }
+    if effective_id != t.id {
+        if let Some(node) = guard.targets.iter().find(|n| n.id == effective_id) {
+            if !node.enabled {
+                return format!("「{}」未启用：{} 的安装位由它接管", node.name, t.name);
+            }
+            if let Some(vault) = crate::discover::effective_vault_dir(&guard.ui.vault_path) {
+                if symlinks::same_dir(&vault, &node.skills_dir) {
+                    return format!(
+                        "「{}」同时是中央仓库（{}），请先在设置里更改中央仓库路径",
+                        node.name,
+                        node.skills_dir.display()
+                    );
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+#[tauri::command(async)]
+pub fn plan_agent_copy(
+    req: CopyPlanRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CopyPlan, String> {
+    let guard = state.inner.read();
+    let from_eff = symlinks::resolve_link_id(&guard, &req.from_target_id);
+    let from_name = guard
+        .targets
+        .iter()
+        .find(|t| t.id == req.from_target_id)
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| req.from_target_id.clone());
+    let skills = managed_skills_of(&guard, &from_eff);
+
+    let mut targets = Vec::new();
+    for to_id in &req.to_target_ids {
+        let to_eff = symlinks::resolve_link_id(&guard, to_id);
+        let (name, _) = guard
+            .targets
+            .iter()
+            .find(|t| t.id == *to_id)
+            .map(|t| (t.name.clone(), ()))
+            .unwrap_or_else(|| (to_id.clone(), ()));
+        let same_dest = to_eff == from_eff;
+        let blocked_reason = copy_block_reason(&guard, to_id, &to_eff);
+        let blocked = !blocked_reason.is_empty();
+
+        let mut items = Vec::new();
+        if !same_dest && !blocked {
+            for skill in &skills {
+                let (verdict, link_path) = symlinks::slot_verdict(&guard, skill, &to_eff);
+                use symlinks::SlotVerdict as V;
+                let (action, kind) = match verdict {
+                    V::Clear => ("install", ""),
+                    V::AlreadyInstalled => ("skip_installed", ""),
+                    V::Repair => ("repair", ""),
+                    V::ForeignSymlink => ("conflict", "foreign_symlink"),
+                    V::RealOccupant { is_dir } => ("conflict", if is_dir { "real_dir" } else { "real_file" }),
+                };
+                items.push(CopyPlanItem {
+                    skill_id: skill.id.clone(),
+                    skill_name: skill.name.clone(),
+                    action: action.into(),
+                    conflict_kind: kind.into(),
+                    conflict_path: if action == "conflict" {
+                        link_path.display().to_string()
+                    } else {
+                        String::new()
+                    },
+                });
+            }
+        }
+        targets.push(CopyPlanTarget {
+            target_id: to_id.clone(),
+            target_name: name,
+            same_dest,
+            blocked,
+            blocked_reason,
+            items,
+        });
+    }
+
+    Ok(CopyPlan {
+        from_target_id: req.from_target_id.clone(),
+        from_name,
+        skills: skills
+            .into_iter()
+            .map(|s| CopySkillLite { id: s.id, name: s.name })
+            .collect(),
+        targets,
+    })
+}
+
+/// 用户对单个冲突项的决策：replace=false 跳过，true 替换（真实目录先改名
+/// 备份 `<name>.bak-<ts>`，软链直接摘链重挂）。
+#[derive(Debug, Deserialize)]
+pub struct CopyDecision {
+    pub skill_id: String,
+    pub target_id: String,
+    pub replace: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CopyAgentSkillsRequest {
+    pub from_target_id: String,
+    pub to_target_ids: Vec<String>,
+    pub decisions: Vec<CopyDecision>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TargetCopyResult {
+    pub target_id: String,
+    pub target_name: String,
+    pub same_dest: bool,
+    pub installed: usize,
+    pub repaired: usize,
+    pub skipped_installed: usize,
+    pub skipped_conflict: usize,
+    /// 替换时改名保留的原目录/原文件路径（未删除，可在访达找回）。
+    pub backed_up: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CopyAgentSkillsResult {
+    pub from_target_id: String,
+    pub targets: Vec<TargetCopyResult>,
+}
+
+#[tauri::command(async)]
+pub fn copy_agent_skills(
+    req: CopyAgentSkillsRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CopyAgentSkillsResult, String> {
+    let mut results = Vec::new();
+    {
+        let mut guard = state.inner.write();
+        let from_eff = symlinks::resolve_link_id(&guard, &req.from_target_id);
+        let skills = managed_skills_of(&guard, &from_eff);
+        // (skill_id, target_id) → replace，来自预检阶段用户的逐项决策。
+        let decisions: std::collections::HashMap<(&str, &str), bool> = req
+            .decisions
+            .iter()
+            .map(|d| ((d.skill_id.as_str(), d.target_id.as_str()), d.replace))
+            .collect();
+
+        for to_id in &req.to_target_ids {
+            let Some(t) = guard.targets.iter().find(|t| t.id == *to_id).cloned() else {
+                continue;
+            };
+            let to_eff = symlinks::resolve_link_id(&guard, to_id);
+            let mut res = TargetCopyResult {
+                target_id: t.id.clone(),
+                target_name: t.name.clone(),
+                same_dest: to_eff == from_eff,
+                installed: 0,
+                repaired: 0,
+                skipped_installed: 0,
+                skipped_conflict: 0,
+                backed_up: Vec::new(),
+                failed: Vec::new(),
+            };
+            if res.same_dest {
+                results.push(res);
+                continue;
+            }
+            let reason = copy_block_reason(&guard, to_id, &to_eff);
+            if !reason.is_empty() {
+                res.failed.push(reason);
+                results.push(res);
+                continue;
+            }
+
+            for skill in &skills {
+                let replace = decisions
+                    .get(&(skill.id.as_str(), to_id.as_str()))
+                    .copied()
+                    .unwrap_or(false);
+                // 执行前按磁盘现状重新分类：预检到执行之间磁盘可能变化。
+                let (verdict, link_path) = symlinks::slot_verdict(&guard, skill, &to_eff);
+                use symlinks::SlotVerdict as V;
+                let outcome = match verdict {
+                    V::AlreadyInstalled => {
+                        res.skipped_installed += 1;
+                        continue;
+                    }
+                    V::Repair | V::Clear => {
+                        // Clear/Repair 槽位 Fail 策略即可落链（自有记录修复
+                        // 不看策略；空槽直接建链）。
+                        symlinks::install(&mut guard, skill, to_id, ConflictPolicy::Fail)
+                            .map(|_| if matches!(verdict, V::Repair) { "repair" } else { "install" })
+                    }
+                    V::ForeignSymlink => {
+                        if replace {
+                            // 用户已决策：换链接本身（链接不是用户数据）。
+                            symlinks::install(&mut guard, skill, to_id, ConflictPolicy::Replace)
+                                .map(|_| "install")
+                        } else {
+                            res.skipped_conflict += 1;
+                            continue;
+                        }
+                    }
+                    V::RealOccupant { .. } => {
+                        if replace {
+                            // 先改名备份再落链；备份失败按该项失败报告。
+                            match symlinks::rename_to_backup(&link_path) {
+                                Ok(bk) => {
+                                    res.backed_up.push(bk.display().to_string());
+                                    symlinks::install(&mut guard, skill, to_id, ConflictPolicy::Fail)
+                                        .map(|_| "install")
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            res.skipped_conflict += 1;
+                            continue;
+                        }
+                    }
+                };
+                match outcome {
+                    Ok("repair") => res.repaired += 1,
+                    Ok(_) => res.installed += 1,
+                    Err(e) => {
+                        log::warn!("copy_agent_skills: {} → {} failed: {e:#}", skill.id, t.id);
+                        res.failed.push(format!("{}: {e}", skill.name));
+                    }
+                }
+            }
+            results.push(res);
+        }
+    }
+    state.save().map_err(|e| e.to_string())?;
+    Ok(CopyAgentSkillsResult { from_target_id: req.from_target_id.clone(), targets: results })
+}
+
 /// Uninstall every skill belonging to a source from one target. Does NOT
 /// hide them — they remain available for a later install.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn uninstall_source_group(
     req: GroupTargetRequest,
     state: State<'_, Arc<AppState>>,
@@ -1207,6 +1678,8 @@ pub fn update_source_group(
         if src.kind == SourceKind::Github {
             if let Err(e) = sources::pull_github_source(&mut src) {
                 log::warn!("update_source_group: pull failed: {e:#}");
+            } else {
+                crate::updater::clear_source_update(id);
             }
         }
         // ③ write back the refreshed sha, then rescan (short locks).
@@ -1279,11 +1752,12 @@ fn uninstall_group_from_all_targets(
     }
     if let Some(source) = state.sources.iter_mut().find(|s| s.id == id) {
         source.auto_sync_targets.clear();
+        source.auto_synced.clear();
     }
     Ok(GroupUninstallResult { removed, failed })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn uninstall_source_group_all(
     source_id: String,
     state: State<'_, Arc<AppState>>,
@@ -1324,16 +1798,23 @@ pub fn set_source_mode(
 
 /// Set (or clear) a local source's auto-sync targets. When targets is
 /// non-empty, a filesystem watcher is started so future changes to the folder
-/// trigger an automatic rescan + install. Existing skills are immediately
-/// installed to the targets. Only local sources support this (GitHub sources
-/// don't have a watchable folder).
+/// trigger an automatic rescan + install. By default only a baseline is
+/// recorded: existing skills stay untouched and only skills added later are
+/// auto-installed. Pass `install_existing = true` (the add-source "install
+/// all + watch" path) to also fill in the current skills once. Only local
+/// sources support this (GitHub sources don't have a watchable folder).
 #[derive(Debug, Deserialize)]
 pub struct SetAutoSyncRequest {
     pub source_id: String,
     pub target_ids: Vec<String>,
+    /// true = 先把当前已有的 skill 补齐安装一次（添加来源时的「全部安装 +
+    /// 监听」路径）；false/缺省 = 只建立基线，自动安装仅对之后新增的 skill
+    /// 生效（来源行 ⚡ 配置入口）。旧前端不带该字段，按 false 处理。
+    #[serde(default)]
+    pub install_existing: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_source_auto_sync(
     req: SetAutoSyncRequest,
     state: State<'_, Arc<AppState>>,
@@ -1355,11 +1836,18 @@ pub fn set_source_auto_sync(
         return Err("auto-sync is only supported for local sources".to_string());
     }
 
-    // Write the targets back.
+    // Write the targets back and prune the incremental watermark to the
+    // targets that stay configured. Disabling auto-sync clears it entirely so
+    // a later re-enable starts from a clean slate.
     {
         let mut guard = state.inner.write();
         if let Some(src) = guard.sources.iter_mut().find(|s| s.id == id) {
             src.auto_sync_targets = req.target_ids.clone();
+            if req.target_ids.is_empty() {
+                src.auto_synced.clear();
+            } else {
+                src.auto_synced.retain(|tid, _| req.target_ids.contains(tid));
+            }
         }
     }
     state.save().map_err(|e| e.to_string())?;
@@ -1372,8 +1860,9 @@ pub fn set_source_auto_sync(
         return Ok(());
     }
 
-    // Immediately install existing skills into the targets (the watcher only
-    // fires on future changes; the first install happens here).
+    // 配置入口只建立基线：当前已有的 skill 全部记为「已处理」但不安装，
+    // 自动安装从下一个新增的 skill 开始生效。添加来源时的「全部安装 +
+    // 监听」传 install_existing=true，先补齐当前技能再建基线。
     let mut installed = 0usize;
     let mut failed: Vec<String> = Vec::new();
     {
@@ -1384,16 +1873,43 @@ pub fn set_source_auto_sync(
             .filter(|s| s.source_id == id)
             .cloned()
             .collect();
-        for tid in &req.target_ids {
-            for skill in &skills {
-                match symlinks::install(&mut guard, skill, tid, ConflictPolicy::Fail) {
-                    Ok(_) => installed += 1,
-                    Err(e) => {
-                        log::warn!(
-                            "set_source_auto_sync: source={id} skill={} target={tid}: {e:#}",
-                            skill.name
-                        );
-                        failed.push(format!("{}: {e}", skill.name));
+        // 安装失败的不记基线，下一次扫描还会重试。
+        let mut failed_ids: std::collections::HashSet<String> = Default::default();
+        if req.install_existing {
+            for tid in &req.target_ids {
+                let eff = symlinks::resolve_link_id(&guard, tid);
+                for skill in &skills {
+                    if guard
+                        .installations
+                        .iter()
+                        .any(|i| i.skill_id == skill.id && i.target_id == eff)
+                    {
+                        continue; // 已经装好，不重装/不修复
+                    }
+                    match symlinks::install(&mut guard, skill, tid, ConflictPolicy::Fail) {
+                        Ok(_) => installed += 1,
+                        Err(e) => {
+                            log::warn!(
+                                "set_source_auto_sync: source={id} skill={} target={tid}: {e:#}",
+                                skill.name
+                            );
+                            failed_ids.insert(skill.id.clone());
+                            failed.push(format!("{}: {e}", skill.name));
+                        }
+                    }
+                }
+            }
+        }
+        // 基线 = 当前来源里的全部 skill（安装失败的除外）。
+        if let Some(src) = guard.sources.iter_mut().find(|s| s.id == id) {
+            for tid in &req.target_ids {
+                let handled = src.auto_synced.entry(tid.clone()).or_default();
+                for skill in &skills {
+                    if failed_ids.contains(&skill.id) {
+                        continue;
+                    }
+                    if !handled.iter().any(|sid| sid == &skill.id) {
+                        handled.push(skill.id.clone());
                     }
                 }
             }
@@ -1405,14 +1921,16 @@ pub fn set_source_auto_sync(
         "set_source_auto_sync: source={id} — {installed} installed, {} failed",
         failed.len()
     );
-    let _ = app.emit(
-        "skill-dock://auto-synced",
-        serde_json::json!({
-            "source_id": id.to_string(),
-            "installed": installed,
-            "failed": failed,
-        }),
-    );
+    if installed > 0 || !failed.is_empty() {
+        let _ = app.emit(
+            "skill-dock://auto-synced",
+            serde_json::json!({
+                "source_id": id.to_string(),
+                "installed": installed,
+                "failed": failed,
+            }),
+        );
+    }
     Ok(())
 }
 
@@ -1476,6 +1994,7 @@ pub async fn apply_updates(
         if let Err(e) = state_arc.save() {
             log::warn!("apply_updates: save after pull failed: {e:#}");
         }
+        crate::updater::clear_source_update(id);
         run_scan_blocking(&app_cloned, &state_arc, id, "apply-update".to_string());
         let _ = app_cloned.emit("skill-dock://source-scanned", id.to_string());
         Ok(())
@@ -1593,26 +2112,31 @@ fn collect_dir_manifest(root: &Path, prefix: &str, out: &mut Manifest) -> Result
 
 /// 详情页冲突弹窗：给出 agent 安装位上"占用者"的类型，并与托管 skill 目录
 /// 做逐文件对比。真实目录/文件是用户数据，应用只读不写——对比是只读操作。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn diff_skill_target(
     req: SkillTargetDiffRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SkillTargetDiff, String> {
-    let guard = state.inner.read();
-    let skill = guard.skills.get(&req.skill_id).ok_or("skill not found")?;
-    let target = guard
-        .targets
-        .iter()
-        .find(|t| t.id == req.target_id)
-        .ok_or("target not found")?;
+    // 锁内只取路径；下面的 stat/哈希可能很慢，必须放到锁外，否则会挡住
+    // 所有需要状态锁的命令。
+    let (skill_path, link_path) = {
+        let guard = state.inner.read();
+        let skill = guard.skills.get(&req.skill_id).ok_or("skill not found")?;
+        let target = guard
+            .targets
+            .iter()
+            .find(|t| t.id == req.target_id)
+            .ok_or("target not found")?;
 
-    // 台账优先：安装可能落在默认目录之外的额外地址里；无记录时才按默认目录预测。
-    let link_path = guard
-        .installations
-        .iter()
-        .find(|i| i.skill_id == req.skill_id && i.target_id == req.target_id)
-        .map(|i| i.link_path.clone())
-        .unwrap_or_else(|| target.skills_dir.join(symlinks::link_name_for(skill)));
+        // 台账优先：安装可能落在默认目录之外的额外地址里；无记录时才按默认目录预测。
+        let link_path = guard
+            .installations
+            .iter()
+            .find(|i| i.skill_id == req.skill_id && i.target_id == req.target_id)
+            .map(|i| i.link_path.clone())
+            .unwrap_or_else(|| target.skills_dir.join(symlinks::link_name_for(skill)));
+        (skill.absolute_path.clone(), link_path)
+    }; // release read lock before touching the filesystem
     let occupant = symlinks::classify(&link_path);
 
     let kind = match &occupant {
@@ -1650,7 +2174,7 @@ pub fn diff_skill_target(
 
     let mut a: Manifest = BTreeMap::new();
     let mut b: Manifest = BTreeMap::new();
-    collect_dir_manifest(&skill.absolute_path, "", &mut a)?;
+    collect_dir_manifest(&skill_path, "", &mut a)?;
     collect_dir_manifest(&other, "", &mut b)?;
 
     let mut names: std::collections::BTreeSet<String> = a.keys().cloned().collect();
@@ -1682,6 +2206,28 @@ pub fn diff_skill_target(
         rows,
         note: None,
     })
+}
+
+/// 重新写入内置 skill（设置页 / 首启弹窗用）。内容没变就是 no-op，
+/// 返回 status 让界面区分 installed / up-to-date / skipped-modified / foreign。
+#[tauri::command]
+pub fn install_builtin_skill(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::builtin_skill::EnsureOutcome, String> {
+    let cli_command = std::env::current_exe()
+        .map(|exe| crate::builtin_skill::cli_command_for(&exe))
+        .unwrap_or_else(|_| "skilldock".to_string());
+    let outcome = crate::builtin_skill::ensure(&state, &cli_command).map_err(|e| e.message)?;
+
+    if outcome.changed {
+        if let Some(id) = outcome.source_id.as_deref().and_then(|s| Uuid::parse_str(s).ok()) {
+            // 同步扫一次（就一个小目录），保证前端拿到 skill_id 时索引里已经有了。
+            run_scan_blocking(&app, &state, id, "builtin".to_string());
+            let _ = app.emit("skill-dock://source-scanned", ());
+        }
+    }
+    Ok(outcome)
 }
 
 // Allow unused PathBuf import without warnings in some build modes.
@@ -2017,5 +2563,156 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    fn test_skill(source_id: Uuid, name: &str) -> Skill {
+        Skill {
+            id: format!("{source_id}:{name}"),
+            source_id,
+            name: name.into(),
+            description: String::new(),
+            relative_path: PathBuf::from(name),
+            absolute_path: PathBuf::from("/tmp/skill-dock-test").join(name),
+            has_skill_md: true,
+            content_hash: String::new(),
+            modified_at: Utc::now(),
+            size_bytes: 0,
+            is_shared: false,
+            is_symlink: false,
+            symlink_target: None,
+        }
+    }
+
+    fn test_installation(skill: &Skill, target_id: &str) -> Installation {
+        Installation {
+            skill_id: skill.id.clone(),
+            target_id: target_id.into(),
+            link_path: PathBuf::from("/tmp/skill-dock-test").join(&skill.name),
+            installed_at: Utc::now(),
+            status: "ok".into(),
+        }
+    }
+
+    #[test]
+    fn auto_sync_plan_only_targets_skills_never_installed() {
+        let root = unique_test_dir();
+        let mut state = PersistedState::current();
+        let source = sources::add_local(
+            &mut state,
+            "Test".into(),
+            root.to_string_lossy().into_owned(),
+            SourceMode::Flat,
+            vec!["agent".into()],
+        )
+        .unwrap();
+
+        let installed = test_skill(source.id, "installed");
+        let handled = test_skill(source.id, "handled");
+        let fresh = test_skill(source.id, "fresh");
+        for s in [&installed, &handled, &fresh] {
+            state.skills.insert(s.id.clone(), s.clone());
+        }
+        // installed：台账里已有（之前手动或自动装过）。
+        state.installations.push(test_installation(&installed, "agent"));
+        // handled：以前自动装过，后来被手动卸载 —— 水印必须拦住它。
+        state
+            .sources
+            .iter_mut()
+            .find(|s| s.id == source.id)
+            .unwrap()
+            .auto_synced
+            .insert("agent".into(), vec![handled.id.clone()]);
+
+        let (plan, changed) = plan_auto_sync(&mut state, source.id);
+        assert_eq!(plan.len(), 1, "只有从未处理过的 skill 进计划");
+        assert_eq!(plan[0].0, "agent");
+        assert_eq!(plan[0].1.id, fresh.id);
+        assert!(changed, "已装但未记水印的 skill 应被补记");
+        let watermark = &state.sources.iter().find(|s| s.id == source.id).unwrap().auto_synced;
+        assert!(watermark["agent"].contains(&installed.id));
+        assert!(watermark["agent"].contains(&handled.id));
+
+        // 安装成功后记水印 → 再扫一次什么都不做。
+        state.installations.push(test_installation(&fresh, "agent"));
+        mark_auto_synced(&mut state, source.id, "agent", &fresh.id);
+        let (plan, _) = plan_auto_sync(&mut state, source.id);
+        assert!(plan.is_empty(), "已处理的 skill 不得重复安装");
+
+        // 全部手动卸载后，水印仍然阻止扫描把它们装回来。
+        state.installations.clear();
+        let (plan, _) = plan_auto_sync(&mut state, source.id);
+        assert!(plan.is_empty(), "手动卸载不得被下一次扫描撤销");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_sync_plan_is_empty_without_targets() {
+        let root = unique_test_dir();
+        let mut state = PersistedState::current();
+        let source = sources::add_local(
+            &mut state,
+            "Test".into(),
+            root.to_string_lossy().into_owned(),
+            SourceMode::Flat,
+            vec![],
+        )
+        .unwrap();
+        let skill = test_skill(source.id, "skill");
+        state.skills.insert(skill.id.clone(), skill);
+        let (plan, changed) = plan_auto_sync(&mut state, source.id);
+        assert!(plan.is_empty());
+        assert!(!changed);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ensure_allowed_skill_root_allows_registered_and_rejects_arbitrary_dirs() {
+        let tmp = unique_test_dir();
+        let source_dir = tmp.join("source");
+        let skill_dir = source_dir.join("my-skill");
+        let target_dir = tmp.join("agent-skills");
+        let symlinked_external = tmp.join("external-skill");
+        let arbitrary_dir = tmp.join("secret");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&symlinked_external).unwrap();
+        fs::create_dir_all(&arbitrary_dir).unwrap();
+
+        crate::symlinks::create_symlink(&target_dir.join("ext"), &symlinked_external).unwrap();
+
+        let state = AppState::load(tmp.join("app-data")).unwrap();
+        {
+            let mut guard = state.inner.write();
+            sources::add_local(
+                &mut guard,
+                "src".into(),
+                source_dir.to_string_lossy().into_owned(),
+                SourceMode::Flat,
+                vec![],
+            )
+            .unwrap();
+            guard.targets.push(crate::state::AgentTarget {
+                id: "custom-test".into(),
+                name: "Custom".into(),
+                skills_dir: target_dir.clone(),
+                extra_dirs: vec![],
+                enabled: true,
+                description: String::new(),
+                tag: None,
+                detected: true,
+                user_touched: false,
+                linked_to: None,
+                link_touched: false,
+                is_shared_dir: false,
+            });
+        }
+
+        assert!(ensure_allowed_skill_root(&state, &skill_dir.to_string_lossy()).is_ok());
+        assert!(ensure_allowed_skill_root(&state, &symlinked_external.to_string_lossy()).is_ok());
+        assert!(ensure_allowed_skill_root(&state, &arbitrary_dir.to_string_lossy()).is_err());
+
+        fs::remove_dir_all(tmp).unwrap();
     }
 }

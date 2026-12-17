@@ -254,7 +254,9 @@ export function openComboEditor(groupId: string | null): void {
       const box = item.querySelector("input") as HTMLInputElement;
       item.addEventListener("click", (e) => {
         if ((e.target as HTMLElement).closest("[data-toggle]")) return;
-        box.checked = !box.checked;
+        if (e.target !== box) {
+          box.checked = !box.checked;
+        }
         item.setAttribute("data-checked", String(box.checked));
         paintAgentsSummary();
       });

@@ -15,8 +15,9 @@ import { paintIcons } from "../icon";
 import { toast } from "../toast";
 import { escapeHtml } from "./library";
 import { openModal } from "../modal";
+import { preserveScroll } from "../dom";
 import { ask } from "@tauri-apps/plugin-dialog";
-import type { ProjectOverview, ProjectSkillInfo, ProjectSlotInfo } from "../types";
+import type { ProjectOverview, ProjectSkillInfo, ProjectSlotInfo, Skill } from "../types";
 
 export type SyncStatus = "in_sync" | "project_newer" | "center_newer" | "diverged" | "project_only";
 
@@ -56,28 +57,43 @@ export function renderProjects(mount: HTMLElement): void {
   view.querySelector("[data-act='add']")!.addEventListener("click", () => openAddModal());
   view.querySelector("[data-act='scan']")!.addEventListener("click", () => openScanModal());
 
+  let disposed = false;
+  let reqSeq = 0;
+  let hasLoaded = false;
+  mount.addEventListener("cleanup", () => {
+    disposed = true;
+  }, { once: true });
+
   async function load() {
-    list.innerHTML = `<div class="empty"><p class="empty__sub">扫描中…</p></div>`;
+    const seq = ++reqSeq;
+    if (!hasLoaded) {
+      list.innerHTML = `<div class="empty"><p class="empty__sub">扫描中…</p></div>`;
+    }
     let overviews: ProjectOverview[];
     try {
       overviews = await api.getProjects();
     } catch (e) {
+      if (disposed || seq !== reqSeq) return;
       list.innerHTML = `<div class="empty"><p class="empty__sub">加载失败：${escapeHtml(String(e))}</p></div>`;
       return;
     }
-    if (overviews.length === 0) {
-      list.innerHTML = `
-        <div class="empty">
-          <div class="empty__icon" data-icon="folder" data-size="22"></div>
-          <h2 class="empty__title">还没有注册项目</h2>
-          <p class="empty__sub">添加一个代码仓库，管理它的项目级 skills；也可以先「扫描文件夹」批量发现。</p>
-        </div>`;
+    if (disposed || seq !== reqSeq) return;
+    hasLoaded = true;
+    preserveScroll(mount, () => {
+      if (overviews.length === 0) {
+        list.innerHTML = `
+          <div class="empty">
+            <div class="empty__icon" data-icon="folder" data-size="22"></div>
+            <h2 class="empty__title">还没有注册项目</h2>
+            <p class="empty__sub">添加一个代码仓库，管理它的项目级 skills；也可以先「扫描文件夹」批量发现。</p>
+          </div>`;
+        paintIcons(list);
+        return;
+      }
+      list.innerHTML = "";
+      for (const p of overviews) list.append(renderCard(p));
       paintIcons(list);
-      return;
-    }
-    list.innerHTML = "";
-    for (const p of overviews) list.append(renderCard(p));
-    paintIcons(list);
+    });
   }
 
   function renderCard(p: ProjectOverview): HTMLElement {
@@ -171,13 +187,16 @@ export function renderProjects(mount: HTMLElement): void {
       if (!input.value.trim()) return;
       btn.disabled = true;
       btn.textContent = "添加中…";
+      modal.setBusy(true);
       try {
         await api.addProject(input.value);
         await store.refresh();
+        modal.setBusy(false);
         modal.close();
         toast("已添加项目", "success");
         load();
       } catch (err) {
+        modal.setBusy(false);
         toast(`添加失败：${err}`, "error");
         btn.disabled = false;
         btn.textContent = "添加";
@@ -210,7 +229,7 @@ export function renderProjects(mount: HTMLElement): void {
     `;
     const modal = openModal({ title: "扫描文件夹找项目", body, footer, width: 620 });
     const rootInput = body.querySelector<HTMLInputElement>("[data-input='root']")!;
-    const results = body.querySelector<HTMLElement>("[data-results]!")!;
+    const results = body.querySelector<HTMLElement>("[data-results]")!;
     const addBtn = footer.querySelector<HTMLButtonElement>("[data-act='add']")!;
     const found = new Map<string, boolean>(); // path -> checked
 
@@ -285,17 +304,22 @@ export function renderProjects(mount: HTMLElement): void {
       if (targets.length === 0) return;
       btn.disabled = true;
       btn.textContent = "添加中…";
+      modal.setBusy(true);
       let ok = 0;
       const fails: string[] = [];
-      for (const p of targets) {
-        try {
-          await api.addProject(p);
-          ok++;
-        } catch (err) {
-          fails.push(String(err));
+      try {
+        for (const p of targets) {
+          try {
+            await api.addProject(p);
+            ok++;
+          } catch (err) {
+            fails.push(String(err));
+          }
         }
+        await store.refresh();
+      } finally {
+        modal.setBusy(false);
       }
-      await store.refresh();
       modal.close();
       toast(fails.length ? `添加了 ${ok} 个项目，${fails.length} 个失败：${fails[0]}` : `已添加 ${ok} 个项目`, fails.length ? "error" : "success");
       load();
@@ -343,13 +367,22 @@ export function renderProjectDetail(mount: HTMLElement, projectId: string): void
   });
   view.querySelector("[data-act='refresh']")!.addEventListener("click", load);
   view.querySelector("[data-act='install']")!.addEventListener("click", () => openInstallModal());
-  searchInput.addEventListener("input", paint);
+  searchInput.addEventListener("input", () => {
+    q = searchInput.value;
+    paint();
+  });
 
   // --- 状态 ---
   let allSkills: ProjectSkillInfo[] = [];
   let slots: ProjectSlotInfo[] = [];
   let q = "";
   let statusFilter: SyncStatus | "all" = "all";
+  let disposed = false;
+  let reqSeq = 0;
+  let hasLoaded = false;
+  mount.addEventListener("cleanup", () => {
+    disposed = true;
+  }, { once: true });
   const chipDefs: { key: SyncStatus | "all"; label: string }[] = [
     { key: "all", label: "全部" },
     { key: "project_newer", label: "项目较新" },
@@ -379,7 +412,10 @@ export function renderProjectDetail(mount: HTMLElement, projectId: string): void
   }
 
   async function load() {
-    list.innerHTML = `<div class="empty"><p class="empty__sub">扫描中…</p></div>`;
+    const seq = ++reqSeq;
+    if (!hasLoaded) {
+      list.innerHTML = `<div class="empty"><p class="empty__sub">扫描中…</p></div>`;
+    }
     try {
       const project = store.get().projects.find((p) => p.id === projectId);
       if (project) {
@@ -388,13 +424,20 @@ export function renderProjectDetail(mount: HTMLElement, projectId: string): void
         pathEl.textContent = tildePath(project.path);
         pathEl.title = project.path;
       }
-      [allSkills, slots] = await Promise.all([api.getProjectSkills(projectId), api.getProjectSlots(projectId)]);
+      const [nextSkills, nextSlots] = await Promise.all([api.getProjectSkills(projectId), api.getProjectSlots(projectId)]);
+      if (disposed || seq !== reqSeq) return;
+      allSkills = nextSkills;
+      slots = nextSlots;
+      hasLoaded = true;
     } catch (e) {
+      if (disposed || seq !== reqSeq) return;
       list.innerHTML = `<div class="empty"><p class="empty__sub">加载失败：${escapeHtml(String(e))}</p></div>`;
       return;
     }
-    paintChips();
-    paint();
+    preserveScroll(mount, () => {
+      paintChips();
+      paint();
+    });
   }
 
   function paint() {
@@ -540,6 +583,27 @@ export function renderProjectDetail(mount: HTMLElement, projectId: string): void
   }
 
   // ------------------------------------------------------------------
+  // 技能完整描述弹窗（安装弹窗里列表只显示一行，这里看全文）
+  // ------------------------------------------------------------------
+  function openSkillDescModal(s: Skill): void {
+    const body = document.createElement("div");
+    const desc = s.description.trim();
+    body.innerHTML = desc
+      ? `<p class="lib-pick__fulldesc">${escapeHtml(desc)}</p>`
+      : `<p class="field__hint">这个技能没有填写描述。</p>`;
+    const path = document.createElement("p");
+    path.className = "lib-pick__descpath";
+    path.textContent = tildePath(s.absolute_path);
+    path.title = s.absolute_path;
+    body.append(path);
+    const footer = document.createElement("div");
+    footer.style.cssText = "display:flex;justify-content:flex-end;width:100%";
+    footer.innerHTML = `<button class="btn btn--primary btn--sm" data-act="close">关闭</button>`;
+    const modal = openModal({ title: s.name, body, footer, width: 520 });
+    footer.querySelector("[data-act='close']")!.addEventListener("click", () => modal.close());
+  }
+
+  // ------------------------------------------------------------------
   // 从中央库安装弹窗：选技能 → 选 Agent 槽位 → 选模式
   // ------------------------------------------------------------------
   function openInstallModal(): void {
@@ -561,7 +625,7 @@ export function renderProjectDetail(mount: HTMLElement, projectId: string): void
         </div>
         <div>
           <div class="field__label" style="margin-bottom:6px">2 · 安装到 Agent</div>
-          <div class="proj-slotrow" data-slots></div>
+          <div data-slots></div>
         </div>
         <div>
           <div class="field__label" style="margin-bottom:6px">3 · 安装方式</div>
@@ -576,7 +640,14 @@ export function renderProjectDetail(mount: HTMLElement, projectId: string): void
       <button class="btn btn--ghost" data-act="cancel">取消</button>
       <button class="btn btn--primary" data-act="go" disabled>安装</button>
     `;
-    const modal = openModal({ title: "从中央库安装到项目", body, footer, width: 640 });
+    let slotPicker: SlotPicker | null = null;
+    const modal = openModal({
+      title: "从中央库安装到项目",
+      body,
+      footer,
+      width: 640,
+      onClose: () => slotPicker?.destroy(),
+    });
 
     const skillList = body.querySelector<HTMLElement>("[data-skilllist]")!;
     const slotsHost = body.querySelector<HTMLElement>("[data-slots]")!;
@@ -600,16 +671,16 @@ export function renderProjectDetail(mount: HTMLElement, projectId: string): void
         items.length === 0
           ? `<p class="field__hint">技能库为空或没有匹配 —— 先到「中央技能库」添加来源。</p>`
           : items
-              .map(
-                (s) => `
-            <div class="ip-row proj-scan-row" data-skill="${escapeHtml(s.id)}" data-checked="${s.id === pickedSkillId}">
+              .map((s) => {
+                const desc = s.description.trim();
+                return `
+            <div class="ip-row proj-scan-row lib-pick-row" data-skill="${escapeHtml(s.id)}" data-checked="${s.id === pickedSkillId}">
               <span class="proj-check" data-icon="check" data-size="13"></span>
-              <div class="ip-row__main">
-                <div class="ip-row__name">${escapeHtml(s.name)}</div>
-                <div class="ip-row__path">${escapeHtml(s.description || tildePath(s.absolute_path))}</div>
-              </div>
-            </div>`,
-              )
+              <span class="lib-pick-row__name">${escapeHtml(s.name)}</span>
+              <span class="lib-pick-row__desc" title="${escapeHtml(desc || tildePath(s.absolute_path))}">${escapeHtml(desc || tildePath(s.absolute_path))}</span>
+              ${desc ? `<button type="button" class="lib-pick-row__descbtn" data-desc title="查看完整描述" aria-label="查看完整描述"><span data-icon="view" data-size="13"></span></button>` : ""}
+            </div>`;
+              })
               .join("");
       for (const row of skillList.querySelectorAll<HTMLElement>("[data-skill]")) {
         row.addEventListener("click", () => {
@@ -619,26 +690,20 @@ export function renderProjectDetail(mount: HTMLElement, projectId: string): void
           }
           goBtn.disabled = false;
         });
+        row.querySelector("[data-desc]")?.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const skill = allLibSkills.find((s) => s.id === row.dataset.skill);
+          if (skill) openSkillDescModal(skill);
+        });
       }
       paintIcons(skillList);
     }
     search.addEventListener("input", paintSkills);
     paintSkills();
 
-    slotsHost.innerHTML = slots
-      .map(
-        (sl) => `
-        <button class="proj-slot ${sl.dir === pickedSlot ? "is-picked" : ""}" data-slot="${escapeHtml(sl.dir)}" title="${escapeHtml(sl.display)}">
-          ${escapeHtml(sl.dir)}${sl.exists ? "" : `<i>未创建</i>`}
-        </button>`,
-      )
-      .join("");
-    for (const btn of slotsHost.querySelectorAll<HTMLButtonElement>("[data-slot]")) {
-      btn.addEventListener("click", () => {
-        pickedSlot = btn.dataset.slot!;
-        for (const b of slotsHost.querySelectorAll("[data-slot]")) b.classList.toggle("is-picked", b === btn);
-      });
-    }
+    slotPicker = createSlotPicker(slotsHost, slots, pickedSlot, (dir) => {
+      pickedSlot = dir;
+    });
 
     const MODES: { key: "copy" | "symlink"; title: string; desc: string }[] = [
       { key: "copy", title: "副本", desc: "拷贝一份进项目，随 git 提交，与库互不影响" },
@@ -667,12 +732,15 @@ export function renderProjectDetail(mount: HTMLElement, projectId: string): void
       const btn = e.currentTarget as HTMLButtonElement;
       btn.disabled = true;
       btn.textContent = "安装中…";
+      modal.setBusy(true);
       try {
         await api.exportSkillToProject(pickedSkillId, projectId, pickedSlot, mode);
+        modal.setBusy(false);
         modal.close();
         toast("已安装到项目", "success");
         load();
       } catch (err) {
+        modal.setBusy(false);
         toast(`安装失败：${err}`, "error");
         btn.disabled = false;
         btn.textContent = "安装";
@@ -681,4 +749,236 @@ export function renderProjectDetail(mount: HTMLElement, projectId: string): void
   }
 
   load();
+}
+
+// ---------------------------------------------------------------------------
+// 可搜索下拉选单（安装弹窗里选 Agent 目录）
+//
+// 触发器长得像 select；展开的选项面板用 position:fixed 挂到 body 上，
+// 避免被 .modal__body 的 overflow 裁掉。面板里带搜索框，目录与 Agent 名
+// 都能匹配。打开期间 Esc 只收面板、不关外层弹窗。
+// ---------------------------------------------------------------------------
+
+interface SlotPicker {
+  destroy(): void;
+}
+
+function createSlotPicker(
+  host: HTMLElement,
+  items: ProjectSlotInfo[],
+  initial: string | null,
+  onChange: (dir: string) => void,
+): SlotPicker {
+  host.innerHTML = `
+    <div class="picker">
+      <button type="button" class="picker__trigger" data-trigger aria-haspopup="listbox" aria-expanded="false">
+        <span class="picker__value" data-value></span>
+        <span class="picker__chev" data-icon="chevronRight" data-size="14"></span>
+      </button>
+    </div>
+  `;
+  const wrap = host.querySelector<HTMLElement>(".picker")!;
+  const trigger = host.querySelector<HTMLButtonElement>("[data-trigger]")!;
+  const valueEl = host.querySelector<HTMLElement>("[data-value]")!;
+
+  // 透明遮罩：接住面板外的第一次点击，只收面板、不触发下层按钮。
+  const mask = document.createElement("div");
+  mask.className = "picker__mask";
+  mask.addEventListener("click", () => closePop());
+
+  const pop = document.createElement("div");
+  pop.className = "picker__pop";
+  pop.hidden = true;
+  pop.innerHTML = `
+    <div class="search picker__search">
+      <span class="search__icon" data-icon="search" data-size="13"></span>
+      <input class="input" placeholder="搜索目录或 Agent…" data-filter />
+    </div>
+    <div class="picker__list" role="listbox" data-list></div>
+  `;
+  const filterInput = pop.querySelector<HTMLInputElement>("[data-filter]")!;
+  const listEl = pop.querySelector<HTMLElement>("[data-list]")!;
+
+  let picked = initial ?? "";
+  let open = false;
+  let kw = "";
+  let activeIndex = -1;
+  let currentMatched: ProjectSlotInfo[] = [];
+
+  function current(): ProjectSlotInfo | undefined {
+    return items.find((s) => s.dir === picked);
+  }
+
+  function paintTrigger() {
+    const cur = current();
+    valueEl.innerHTML = cur
+      ? `<span class="picker__dir">${escapeHtml(cur.dir)}</span>
+         <span class="picker__names">${escapeHtml(cur.display)}</span>
+         ${cur.exists ? "" : `<span class="picker__tag">未创建</span>`}`
+      : `<span class="picker__dir picker__dir--empty">选择目录…</span>`;
+  }
+
+  function syncActiveClass() {
+    const buttons = Array.from(listEl.querySelectorAll<HTMLButtonElement>("[data-dir]"));
+    buttons.forEach((btn, idx) => {
+      btn.classList.toggle("is-active", idx === activeIndex);
+    });
+    if (activeIndex >= 0 && buttons[activeIndex]) {
+      buttons[activeIndex].scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function selectDir(dir: string) {
+    picked = dir;
+    paintTrigger();
+    onChange(picked);
+    closePop();
+    trigger.focus();
+  }
+
+  function paintList() {
+    const k = kw.trim().toLowerCase();
+    const matched = items.filter((s) => !k || s.dir.toLowerCase().includes(k) || s.display.toLowerCase().includes(k));
+    currentMatched = matched;
+    const pickedIdx = matched.findIndex((s) => s.dir === picked);
+    activeIndex = matched.length === 0 ? -1 : (pickedIdx >= 0 ? pickedIdx : 0);
+
+    listEl.innerHTML =
+      matched.length === 0
+        ? `<p class="field__hint picker__empty">没有匹配的目录</p>`
+        : matched
+            .map(
+              (s, idx) => `
+          <button type="button" class="picker__opt${idx === activeIndex ? " is-active" : ""}" role="option" data-dir="${escapeHtml(s.dir)}" aria-selected="${s.dir === picked}">
+            <span class="picker__opt-main">
+              <span class="picker__opt-dir">${escapeHtml(s.dir)}</span>
+              <span class="picker__opt-sub">${escapeHtml(s.display)}</span>
+            </span>
+            ${s.exists ? "" : `<span class="picker__tag">未创建</span>`}
+            <span class="picker__opt-check" data-icon="check" data-size="13"></span>
+          </button>`,
+            )
+            .join("");
+    const buttons = Array.from(listEl.querySelectorAll<HTMLButtonElement>("[data-dir]"));
+    buttons.forEach((btn, idx) => {
+      btn.addEventListener("mouseenter", () => {
+        activeIndex = idx;
+        buttons.forEach((b, i) => b.classList.toggle("is-active", i === activeIndex));
+      });
+      btn.addEventListener("click", () => selectDir(btn.dataset.dir!));
+    });
+    paintIcons(listEl);
+  }
+
+  function positionPop() {
+    const r = trigger.getBoundingClientRect();
+    pop.style.width = `${r.width}px`;
+    pop.style.left = `${r.left}px`;
+    // 先量自然高度，再决定向下还是向上展开，最后按可用空间限制高度。
+    pop.style.maxHeight = "none";
+    const natural = pop.offsetHeight;
+    const spaceBelow = window.innerHeight - r.bottom - 10;
+    const spaceAbove = r.top - 10;
+    const wanted = Math.min(natural, 300);
+    const below = spaceBelow >= wanted || spaceBelow >= spaceAbove;
+    const avail = below ? spaceBelow : spaceAbove;
+    pop.style.maxHeight = `${Math.max(120, avail)}px`;
+    if (below) {
+      pop.style.bottom = "auto";
+      pop.style.top = `${r.bottom + 6}px`;
+    } else {
+      pop.style.top = "auto";
+      pop.style.bottom = `${window.innerHeight - r.top + 6}px`;
+    }
+  }
+
+  function onKey(e: KeyboardEvent) {
+    if (!open) return;
+    if (e.key === "Escape") {
+      // 只收面板，别让外层的 Esc 把整个安装弹窗关掉。
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      closePop();
+      trigger.focus();
+      return;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (currentMatched.length === 0) return;
+      e.preventDefault();
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      activeIndex =
+        activeIndex < 0
+          ? 0
+          : (activeIndex + delta + currentMatched.length) % currentMatched.length;
+      syncActiveClass();
+      return;
+    }
+    if (e.key === "Home") {
+      if (currentMatched.length === 0) return;
+      e.preventDefault();
+      activeIndex = 0;
+      syncActiveClass();
+      return;
+    }
+    if (e.key === "End") {
+      if (currentMatched.length === 0) return;
+      e.preventDefault();
+      activeIndex = currentMatched.length - 1;
+      syncActiveClass();
+      return;
+    }
+    if (e.key === "Enter") {
+      if (activeIndex >= 0 && currentMatched[activeIndex]) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        selectDir(currentMatched[activeIndex].dir);
+      }
+    }
+  }
+
+  function onScroll(e: Event) {
+    if (pop.contains(e.target as Node)) return;
+    closePop();
+  }
+
+  function openPop() {
+    if (open) return;
+    open = true;
+    kw = "";
+    filterInput.value = "";
+    paintList();
+    pop.hidden = false;
+    document.body.append(mask, pop);
+    positionPop();
+    trigger.setAttribute("aria-expanded", "true");
+    wrap.classList.add("is-open");
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", closePop);
+    filterInput.focus();
+  }
+
+  function closePop() {
+    if (!open) return;
+    open = false;
+    pop.hidden = true;
+    pop.remove();
+    mask.remove();
+    trigger.setAttribute("aria-expanded", "false");
+    wrap.classList.remove("is-open");
+    document.removeEventListener("keydown", onKey, true);
+    document.removeEventListener("scroll", onScroll, true);
+    window.removeEventListener("resize", closePop);
+  }
+
+  trigger.addEventListener("click", () => (open ? closePop() : openPop()));
+  filterInput.addEventListener("input", () => {
+    kw = filterInput.value;
+    paintList();
+    positionPop();
+  });
+
+  paintTrigger();
+  paintIcons(host);
+  return { destroy: closePop };
 }

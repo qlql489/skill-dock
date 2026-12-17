@@ -17,7 +17,8 @@
 import { api } from "../api";
 import { store } from "../store";
 import { paintIcons } from "../icon";
-import { escapeHtml, marked } from "./library";
+import { escapeHtml } from "./library";
+import { bindSafeMarkdownLinks, renderSafeMarkdown } from "../markdown";
 import type { Skill, FileTreeNode } from "../types";
 
 export function renderSourceSkills(mount: HTMLElement, sourceId: string): void {
@@ -367,11 +368,8 @@ export function renderSourceSkills(mount: HTMLElement, sourceId: string): void {
     if (isMd) {
       const rendered = document.createElement("div");
       rendered.className = "md-body";
-      try {
-        rendered.innerHTML = marked.parse(content, { async: false }) as string;
-      } catch {
-        rendered.textContent = content;
-      }
+      rendered.append(renderSafeMarkdown(content));
+      bindSafeMarkdownLinks(rendered);
       contentCol.append(rendered);
     } else {
       const pre = document.createElement("pre");

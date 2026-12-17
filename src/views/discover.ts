@@ -15,7 +15,8 @@ import { agentIconMarkup, paintAgentIcons } from "../agent-icons";
 import { toast } from "../toast";
 import { escapeHtml } from "./library";
 import { openSkillDetail, openLocalSkillDetail } from "./skill";
-import { openAdoptModal } from "../adopt-modal";
+import { openAdoptModal, openBatchAdoptModal } from "../adopt-modal";
+import { preserveScroll } from "../dom";
 import { ask } from "@tauri-apps/plugin-dialog";
 import type { DiscoveredSkillGroup, DiscoveredLink } from "../types";
 
@@ -30,6 +31,17 @@ function loadTab(): DiscoverTab {
   }
 }
 
+function normalizeDirPath(p: string): string {
+  return (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+function isUnderDir(filePath: string, dirPath: string): boolean {
+  const dir = normalizeDirPath(dirPath);
+  if (!dir) return false;
+  const file = normalizeDirPath(filePath);
+  return file === dir || file.startsWith(`${dir}/`);
+}
+
 export function renderDiscover(mount: HTMLElement): void {
   mount.innerHTML = "";
   const view = document.createElement("div");
@@ -41,6 +53,10 @@ export function renderDiscover(mount: HTMLElement): void {
   let qGlobal = "";
   let qAgents = "";
   let selectedAgent: string | null = null; // agents 视角当前选中的 agent
+  const selectedPaths = new Set<string>(); // 勾选待批量纳入管理的 real_path
+  let disposed = false;
+  let reqSeq = 0;
+  let hasLoaded = false;
 
   // --- 顶部：tab 切换 + 重新扫描 ---
   const topbar = document.createElement("div");
@@ -71,13 +87,18 @@ export function renderDiscover(mount: HTMLElement): void {
 
   // --- 全局视角 pane ---
   const globalPane = document.createElement("div");
+  const globalToolbar = document.createElement("div");
+  globalToolbar.className = "discover-toolbar";
+  const globalActions = document.createElement("div");
+  globalActions.className = "discover-actions";
   const globalList = document.createElement("div");
   globalList.className = "discover-list";
   globalPane.innerHTML = `
-    <p class="discover-hint">扫描所有启用 Agent 的 skills 目录，按真实文件聚合。软链指向同一个目录的会归为一组；不在中央技能库里的可以一键纳入管理：复制到中央仓库或本地来源，并自动把软链改指向新副本。</p>
+    <p class="discover-hint">扫描所有启用 Agent 的 skills 目录，按真实文件聚合。软链指向同一个目录的会归为一组；不在中央技能库里的可以单个或批量纳入管理：复制到中央仓库或本地来源，并自动把软链改指向新副本。</p>
   `;
   const globalSearch = buildSearchBox(qGlobal, (v) => { qGlobal = v; paintGlobal(); });
-  globalPane.append(globalSearch, globalList);
+  globalToolbar.append(globalSearch, globalActions);
+  globalPane.append(globalToolbar, globalList);
   view.append(globalPane);
 
   // --- agents 视角 pane：左 agent 列表（单选，顺序同 agents 页），
@@ -88,10 +109,15 @@ export function renderDiscover(mount: HTMLElement): void {
   agentSide.className = "dpick-side";
   const agentsMain = document.createElement("div");
   agentsMain.className = "dpick-main";
+  const agentsToolbar = document.createElement("div");
+  agentsToolbar.className = "discover-toolbar";
+  const agentsActions = document.createElement("div");
+  agentsActions.className = "discover-actions";
   const agentsList = document.createElement("div");
   agentsList.className = "discover-list";
   const agentsSearch = buildSearchBox(qAgents, (v) => { qAgents = v; paintAgents(); });
-  agentsMain.append(agentsSearch, agentsList);
+  agentsToolbar.append(agentsSearch, agentsActions);
+  agentsMain.append(agentsToolbar, agentsList);
   agentsPane.append(agentSide, agentsMain);
   view.append(agentsPane);
 
@@ -110,15 +136,29 @@ export function renderDiscover(mount: HTMLElement): void {
 
   // --- 数据加载 ---
   async function load() {
-    globalList.innerHTML = agentsList.innerHTML = `<div class="empty"><p class="empty__sub">扫描中…</p></div>`;
+    const seq = ++reqSeq;
+    if (!hasLoaded) {
+      globalList.innerHTML = agentsList.innerHTML = `<div class="empty"><p class="empty__sub">扫描中…</p></div>`;
+    }
     try {
       // 一次拉全量（含未启用 Agent），两个 tab 各自前端过滤。
-      allGroups = await api.discoverLocalSkills(true);
+      const next = await api.discoverLocalSkills(true);
+      if (disposed || seq !== reqSeq) return;
+      allGroups = next;
+      hasLoaded = true;
+      // 清理已纳管或已消失的勾选项，避免残留过期路径。
+      const stillUnmanaged = new Set(
+        allGroups.filter((g) => !g.source_id).map((g) => g.real_path),
+      );
+      for (const p of [...selectedPaths]) {
+        if (!stillUnmanaged.has(p)) selectedPaths.delete(p);
+      }
     } catch (e) {
+      if (disposed || seq !== reqSeq) return;
       globalList.innerHTML = agentsList.innerHTML = `<div class="empty"><p class="empty__sub">扫描失败：${escapeHtml(String(e))}</p></div>`;
       return;
     }
-    paintActive();
+    preserveScroll([mount, agentSide, agentsMain], paintActive);
   }
 
   function paintActive() {
@@ -130,17 +170,41 @@ export function renderDiscover(mount: HTMLElement): void {
     else paintAgents();
   }
 
-  /** 当前 tab 下的 (组, 可见落点) 列表。agents 视角 = 只看选中的那个 agent。 */
+  /** agents 视角下某个目标可见的落点：
+   *  - 选中「通用skills目录」本身时，完整展示其目录下的 skill；
+   *  - 选中具体 Agent 时，只保留它自己目录的 skill，不显示本体位于通用目录
+   *    （~/.agents/skills/）的软链以及来自通用目录本身的落点。 */
+  function linksForAgentView(g: DiscoveredSkillGroup, targetId: string): DiscoveredLink[] {
+    const targets = store.get().targets;
+    const target = targets.find((t) => t.id === targetId);
+    const shared = targets.find((t) => t.is_shared_dir);
+    const sharedDir = shared?.skills_dir ?? "";
+    const excludeShared = !!target && !target.is_shared_dir && !!shared;
+
+    if (excludeShared) {
+      const livesInSharedDir =
+        (sharedDir && isUnderDir(g.real_path, sharedDir)) ||
+        g.links.some((l) => l.target_id === shared.id && !l.is_symlink);
+      if (livesInSharedDir) return [];
+    }
+
+    return g.links.filter((l) => {
+      if (l.target_id !== targetId) return false;
+      if (excludeShared && sharedDir && isUnderDir(l.link_path, sharedDir)) return false;
+      return true;
+    });
+  }
+
+  /** 当前 tab 下的 (组, 可见落点) 列表。agents 视角 = 只看选中的那个 agent 自己目录。 */
   function visibleGroups(): { g: DiscoveredSkillGroup; links: DiscoveredLink[] }[] {
     const enabledIds = new Set(store.get().targets.filter((t) => t.enabled).map((t) => t.id));
-    const scope = tab === "global"
-      ? enabledIds
-      : (selectedAgent ? new Set([selectedAgent]) : new Set<string>());
     const q = (tab === "global" ? qGlobal : qAgents).trim().toLowerCase();
 
     const out: { g: DiscoveredSkillGroup; links: DiscoveredLink[] }[] = [];
     for (const g of allGroups) {
-      const links = g.links.filter((l) => scope.has(l.target_id));
+      const links = tab === "global"
+        ? g.links.filter((l) => enabledIds.has(l.target_id))
+        : (selectedAgent ? linksForAgentView(g, selectedAgent) : []);
       if (links.length === 0) continue;
       if (q && !g.name.toLowerCase().includes(q) && !g.real_path.toLowerCase().includes(q)) continue;
       out.push({ g, links });
@@ -149,10 +213,71 @@ export function renderDiscover(mount: HTMLElement): void {
     return out.sort((a, b) => Number(!!a.g.source_id) - Number(!!b.g.source_id));
   }
 
+  function paintBatchActions(
+    host: HTMLElement,
+    items: { g: DiscoveredSkillGroup; links: DiscoveredLink[] }[],
+    repaint: () => void,
+  ) {
+    const unmanaged = items.filter((it) => !it.g.source_id).map((it) => it.g);
+    if (unmanaged.length === 0) {
+      host.innerHTML = "";
+      host.style.display = "none";
+      return;
+    }
+    host.style.display = "";
+    const selectedVisible = unmanaged.filter((g) => selectedPaths.has(g.real_path));
+    const selCount = selectedVisible.length;
+    const allCount = unmanaged.length;
+    const allChecked = selCount === allCount;
+    const partial = selCount > 0 && selCount < allCount;
+
+    host.innerHTML = `
+      <label class="discover-sel-all" title="勾选/取消当前列表全部未纳管 skill">
+        <input type="checkbox" data-act="toggle-all" ${allChecked ? "checked" : ""} />
+        <span>${selCount > 0 ? `已选 ${selCount}/${allCount}` : `全选未纳管 (${allCount})`}</span>
+      </label>
+      ${selCount > 0
+        ? `<button class="btn btn--ghost btn--sm" data-act="clear-sel" title="取消当前勾选">清空</button>`
+        : ""}
+      ${selCount > 0 && selCount < allCount
+        ? `<button class="btn btn--primary btn--sm" data-act="adopt-selected" title="将已勾选的 ${selCount} 个 skill 纳入管理"><span data-icon="upload" data-size="13"></span>纳入已选 (${selCount})</button>
+           <button class="btn btn--ghost btn--sm" data-act="adopt-all" title="将当前列表全部 ${allCount} 个未纳管 skill 纳入管理"><span data-icon="upload" data-size="13"></span>全部纳入 (${allCount})</button>`
+        : `<button class="btn btn--primary btn--sm" data-act="adopt-all" title="将当前列表全部 ${allCount} 个未纳管 skill 纳入管理"><span data-icon="upload" data-size="13"></span>全部纳入 (${allCount})</button>`}
+    `;
+    const toggleAll = host.querySelector<HTMLInputElement>("[data-act='toggle-all']")!;
+    toggleAll.indeterminate = partial;
+    toggleAll.addEventListener("change", () => {
+      if (toggleAll.checked) {
+        for (const g of unmanaged) selectedPaths.add(g.real_path);
+      } else {
+        for (const g of unmanaged) selectedPaths.delete(g.real_path);
+      }
+      repaint();
+    });
+    host.querySelector("[data-act='clear-sel']")?.addEventListener("click", () => {
+      for (const g of unmanaged) selectedPaths.delete(g.real_path);
+      repaint();
+    });
+    host.querySelector("[data-act='adopt-selected']")?.addEventListener("click", () => {
+      openBatchAdoptModal(
+        selectedVisible.map((g) => ({ name: g.name, realPath: g.real_path })),
+        load,
+      );
+    });
+    host.querySelector("[data-act='adopt-all']")?.addEventListener("click", () => {
+      openBatchAdoptModal(
+        unmanaged.map((g) => ({ name: g.name, realPath: g.real_path })),
+        load,
+      );
+    });
+    paintIcons(host);
+  }
+
   function paintList(
     host: HTMLElement,
     items: { g: DiscoveredSkillGroup; links: DiscoveredLink[] }[],
     emptyText: string,
+    onSelectionChange: () => void,
   ) {
     host.innerHTML = "";
     if (items.length === 0) {
@@ -164,31 +289,40 @@ export function renderDiscover(mount: HTMLElement): void {
       paintIcons(host);
       return;
     }
-    for (const it of items) host.append(renderGroup(it.g, it.links));
+    for (const it of items) host.append(renderGroup(it.g, it.links, onSelectionChange));
     paintIcons(host);
   }
 
   function paintGlobal() {
     const items = visibleGroups();
-    paintList(globalList, items, qGlobal ? "没有匹配的 Skill" : "没有扫到 Skill");
+    paintBatchActions(globalActions, items, paintGlobal);
+    paintList(globalList, items, qGlobal ? "没有匹配的 Skill" : "没有扫到 Skill", paintGlobal);
   }
 
   function paintAgents() {
     renderAgentSide();
     const targets = store.get().targets;
     if (!selectedAgent) {
+      agentsActions.innerHTML = "";
+      agentsActions.style.display = "none";
       agentsList.innerHTML = `<div class="empty"><p class="empty__sub">在左侧选择一个 Agent。</p></div>`;
       return;
     }
     const items = visibleGroups();
-    paintList(agentsList, items, targets.length === 0
-      ? "还没有 Agent"
-      : (qAgents ? "没有匹配的 Skill" : "这个 Agent 目录下没有扫到 Skill"));
+    paintBatchActions(agentsActions, items, paintAgents);
+    paintList(
+      agentsList,
+      items,
+      targets.length === 0
+        ? "还没有 Agent"
+        : (qAgents ? "没有匹配的 Skill" : "这个 Agent 目录下没有扫到 Skill"),
+      paintAgents,
+    );
   }
 
-  /** 每个 agent 目录下扫到的 skill 数（用于左侧列表计数）。 */
+  /** 每个 agent 目录下扫到的 skill 数（用于左侧列表计数，与右侧过滤口径一致）。 */
   function countFor(targetId: string): number {
-    return allGroups.filter((g) => g.links.some((l) => l.target_id === targetId)).length;
+    return allGroups.filter((g) => linksForAgentView(g, targetId).length > 0).length;
   }
 
   // ------------------------------------------------------------------
@@ -223,10 +357,16 @@ export function renderDiscover(mount: HTMLElement): void {
   // ------------------------------------------------------------------
   // 组卡片：名称 + 真实路径 + 已纳管/未纳管 + 纳入管理 + 落点 chips
   // ------------------------------------------------------------------
-  function renderGroup(g: DiscoveredSkillGroup, links: DiscoveredLink[]): HTMLElement {
+  function renderGroup(
+    g: DiscoveredSkillGroup,
+    links: DiscoveredLink[],
+    onSelectionChange: () => void,
+  ): HTMLElement {
     const card = document.createElement("div");
     card.className = "dgroup";
     const managed = !!g.source_id;
+    const isChecked = !managed && selectedPaths.has(g.real_path);
+    if (isChecked) card.classList.add("is-selected");
 
     // 两维状态（与 Agent 技能列表页同口径）：
     // · 形态 = 落点是软链还是真实目录（agents 视角的 links 已按所选 Agent
@@ -266,6 +406,11 @@ export function renderDiscover(mount: HTMLElement): void {
 
     card.innerHTML = `
       <div class="dgroup__head">
+        ${managed
+          ? ""
+          : `<label class="dgroup__check" title="勾选以批量纳入管理">
+               <input type="checkbox" data-select ${isChecked ? "checked" : ""} aria-label="勾选 ${escapeHtml(g.name)}" />
+             </label>`}
         <div class="dgroup__title">
           <div class="dgroup__nameline">
             <h3>${escapeHtml(g.name)}</h3>
@@ -277,18 +422,27 @@ export function renderDiscover(mount: HTMLElement): void {
           ${managedBadge}
           ${managed
             ? `<button class="btn btn--danger btn--ghost btn--sm" data-delete title="删除：移除所有 Agent 上的软链，真实目录移入废纸篓"><span data-icon="delete" data-size="13"></span>删除</button>`
-            : `<button class="btn btn--primary btn--sm" data-adopt title="复制到中央技能库，并接管后续安装、更新与同步管理"><span data-icon="upload" data-size="13"></span>纳入管理</button>`}
+            : `<button class="btn btn--primary btn--sm" data-adopt title="复制到中央技能库，并接管后续安装、更新与同步管理"><span data-icon="upload" data-size="13"></span>纳入管理</button>
+               <button class="btn btn--danger btn--ghost btn--sm" data-delete title="删除：移除所有 Agent 上的软链，真实目录移入废纸篓"><span data-icon="delete" data-size="13"></span>删除</button>`}
         </div>
       </div>
       ${symlinkLinks.length && tab === "global" ? `<div class="dgroup__links">${linkChips}</div>` : ""}
     `;
 
     // 整卡可点进详情：已纳管走技能库详情（含 Agents 安装区），未纳管走
-    // 路径详情（没有 Agents 区）。纳入管理/删除按钮单独拦截。
+    // 路径详情（没有 Agents 区）。复选框与纳入管理/删除按钮单独拦截。
     card.classList.add("is-clickable");
     card.addEventListener("click", () => {
       if (g.skill_id) openSkillDetail(g.skill_id, "#/discover");
       else openLocalSkillDetail(g.real_path, "#/discover");
+    });
+    const checkWrap = card.querySelector<HTMLElement>(".dgroup__check");
+    const checkBox = card.querySelector<HTMLInputElement>("[data-select]");
+    checkWrap?.addEventListener("click", (e) => e.stopPropagation());
+    checkBox?.addEventListener("change", () => {
+      if (checkBox.checked) selectedPaths.add(g.real_path);
+      else selectedPaths.delete(g.real_path);
+      onSelectionChange();
     });
     card.querySelector("[data-adopt]")?.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -332,5 +486,8 @@ export function renderDiscover(mount: HTMLElement): void {
   paintActive();
   load();
   const unsub = store.subscribe(() => { /* 数据经 load() 自刷新；订阅仅为保持与其它页一致的生存期 */ });
-  mount.addEventListener("cleanup", () => unsub(), { once: true });
+  mount.addEventListener("cleanup", () => {
+    disposed = true;
+    unsub();
+  }, { once: true });
 }

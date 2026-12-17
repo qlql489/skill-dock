@@ -9,7 +9,7 @@ import {
   Filter, ArrowUpDown, AlertCircle, Check, Link, Unlink, Download,
   FileText, LayoutGrid, GitBranch, MoreHorizontal, ArrowRight, ArrowLeft,
   Terminal, Sparkles, Globe, Book, Package, Layers, ChartColumn, Code,
-  ChevronRight, List, GripVertical, Upload,
+  ChevronRight, List, GripVertical, Upload, Zap, ArrowRightLeft,
 } from "lucide";
 import { paintAgentIcons } from "./agent-icons";
 
@@ -60,6 +60,8 @@ const ICONS: Record<string, IconObject> = {
   chevronRight: ChevronRight,
   gripVertical: GripVertical,
   grip: GripVertical,
+  zap: Zap,
+  migrate: ArrowRightLeft,
 };
 
 export function icon(ico: IconObject, size = 18, strokeWidth = 1.75): SVGElement {

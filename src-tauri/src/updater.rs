@@ -38,6 +38,13 @@ pub fn take_last_report() -> UpdateReport {
     LAST_REPORT.lock().clone()
 }
 
+/// Remove a single source from the cached update report (e.g. right after
+/// pulling updates for that source so stale badges clear immediately).
+pub fn clear_source_update(source_id: uuid::Uuid) {
+    let id_str = source_id.to_string();
+    LAST_REPORT.lock().updates.retain(|u| u.source_id != id_str);
+}
+
 pub fn spawn_background(app: AppHandle) {
     std::thread::spawn(move || {
         // Startup check delayed a bit so launch stays snappy; the network

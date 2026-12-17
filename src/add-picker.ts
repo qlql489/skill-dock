@@ -9,10 +9,14 @@
 import { api } from "./api";
 import { store, tildePath } from "./store";
 import { openModal } from "./modal";
+import { bindButtonKeys } from "./dom";
 import { paintIcons } from "./icon";
 import { toast } from "./toast";
 import { markPendingPostAdd, openPostAddForSource } from "./post-add";
+import { canonicalGitUrlKey, parseGitWebUrl } from "./lib/git-url";
 import type { Source } from "./types";
+
+export const MAX_DROP_ZIP_BYTES = 50 * 1024 * 1024;
 
 /** Derive a display name from a path or URL: the last segment after trimming
  *  trailing slashes. e.g. "~/projects/my-skills" → "my-skills",
@@ -25,7 +29,7 @@ function defaultName(pathOrUrl: string): string {
 
 /** 拖入的文件读成 base64（dragDropEnabled=false 时 HTML5 drop 拿不到磁盘路径，
  *  只能把字节交给后端落临时 zip 再走统一导入）。 */
-function fileToBase64(file: File): Promise<string> {
+export function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -63,6 +67,7 @@ export function openAddPicker(): void {
   const applyTypeVisual = (val: TypeKind) => {
     for (const el of Object.values(typeItems)) {
       const active = el.dataset.value === val;
+      el.setAttribute("aria-pressed", String(active));
       el.style.borderColor = active ? "var(--accent)" : "var(--border)";
       el.style.background = active ? "var(--accent-soft)" : "var(--bg)";
       el.style.boxShadow = active ? "var(--shadow-glow)" : "none";
@@ -78,12 +83,7 @@ export function openAddPicker(): void {
     // role=button 让 AX/键盘能触达（和下方导入方式卡片一致），否则辅助工具切不了类型
     item.setAttribute("role", "button");
     item.tabIndex = 0;
-    item.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        (item as HTMLDivElement).click();
-      }
-    });
+    bindButtonKeys(item);
     item.style.cssText = `
       display:flex;align-items:flex-start;gap:12px;
       padding:14px 16px;border:1px solid var(--border);border-radius:10px;
@@ -157,6 +157,13 @@ export function openAddPicker(): void {
           <label class="field__label">显示名称</label>
           <input class="input" data-input="name" placeholder="自动取文件夹名" />
         </div>
+        <details style="border:1px solid var(--border);border-radius:8px;padding:8px 12px;background:var(--surface-1)" data-local-git-wrap>
+          <summary style="cursor:pointer;font-size:12.5px;font-weight:500;color:var(--ink-dim);user-select:none">可选：绑定同步 Git 地址（跨机双向同步）</summary>
+          <div class="col" style="gap:8px;margin-top:10px">
+            <input class="input" data-input="local-git-url" placeholder="git@github.com:you/my-skills.git 或 https://..." spellcheck="false" />
+            <div class="field__hint" style="margin:0">仅原地引用模式生效；若该目录已是 Git 仓库将自动识别 origin，无需重复填写。</div>
+          </div>
+        </details>
       `;
       const modeHint = (): string =>
         localMode === "copy"
@@ -165,6 +172,7 @@ export function openAddPicker(): void {
       const paintMode = () => {
         for (const card of fields.querySelectorAll<HTMLElement>("[data-import-mode] > [data-mode]")) {
           const active = card.dataset.mode === localMode;
+          card.setAttribute("aria-pressed", String(active));
           card.style.borderColor = active ? "var(--accent)" : "var(--border)";
           card.style.background = active ? "var(--accent-soft)" : "var(--bg)";
           const icon = card.querySelector<HTMLElement>(".mode-icon")!;
@@ -176,6 +184,7 @@ export function openAddPicker(): void {
         if (hint) hint.textContent = modeHint();
       };
       for (const card of fields.querySelectorAll<HTMLElement>("[data-import-mode] > [data-mode]")) {
+        bindButtonKeys(card);
         card.addEventListener("click", () => {
           if (localMode === card.dataset.mode) return;
           localMode = card.dataset.mode as "inplace" | "copy";
@@ -210,6 +219,7 @@ export function openAddPicker(): void {
         <div class="field">
           <label class="field__label">仓库地址</label>
           <input class="input" data-input="gh-url" placeholder="https://github.com/anthropics/skills" />
+          <div class="field__hint" data-gh-url-hint>支持仓库地址或 GitHub/GitLab 子目录链接（将自动识别根仓库并整仓克隆，下一步可勾选需要的 skill）。</div>
         </div>
         <div class="row" style="gap:var(--s-3)">
           <div class="field" style="flex:1">
@@ -231,17 +241,55 @@ export function openAddPicker(): void {
       const nameInput = fields.querySelector<HTMLInputElement>("[data-input='name']");
       if (!nameInput || !srcInput.value.trim()) return;
       if (!nameInput.value.trim() || nameInput.dataset.autofilled === "1") {
-        nameInput.value = defaultName(srcInput.value.trim());
+        const nextName =
+          srcInput.dataset.input === "gh-url"
+            ? parseGitWebUrl(srcInput.value.trim()).repoName
+            : defaultName(srcInput.value.trim());
+        nameInput.value = nextName;
         nameInput.dataset.autofilled = "1";
+      }
+    };
+    const syncGitUrlHintAndFields = (ghInput: HTMLInputElement, fillFields: boolean) => {
+      const raw = ghInput.value.trim();
+      const hintEl = fields.querySelector<HTMLElement>("[data-gh-url-hint]");
+      const branchInput = fields.querySelector<HTMLInputElement>("[data-input='gh-branch']");
+      if (!raw) {
+        if (hintEl) {
+          hintEl.textContent = "支持仓库地址或 GitHub/GitLab 子目录链接（将自动识别根仓库并整仓克隆，下一步可勾选需要的 skill）。";
+          hintEl.classList.remove("field__hint--accent");
+        }
+        return;
+      }
+      const parsed = parseGitWebUrl(raw);
+      if (hintEl) {
+        if (parsed.strippedWebPath) {
+          const branchNote = parsed.branch ? `（分支 ${parsed.branch}）` : "";
+          hintEl.textContent = `已自动识别为根仓库 ${parsed.repoUrl}${branchNote}，整仓克隆后可在下一步勾选需要的 skill。`;
+          hintEl.classList.add("field__hint--accent");
+        } else {
+          hintEl.textContent = "支持仓库地址或 GitHub/GitLab 子目录链接（将自动识别根仓库并整仓克隆，下一步可勾选需要的 skill）。";
+          hintEl.classList.remove("field__hint--accent");
+        }
+      }
+      if (fillFields) {
+        autoFillName(ghInput);
+        if (branchInput && parsed.branch && (!branchInput.value.trim() || branchInput.dataset.autofilled === "1")) {
+          branchInput.value = parsed.branch;
+          branchInput.dataset.autofilled = "1";
+        }
       }
     };
     fields.querySelector<HTMLInputElement>("[data-input='name']")?.addEventListener("input", (e) => {
       delete (e.target as HTMLInputElement).dataset.autofilled;
     });
+    fields.querySelector<HTMLInputElement>("[data-input='gh-branch']")?.addEventListener("input", (e) => {
+      delete (e.target as HTMLInputElement).dataset.autofilled;
+    });
     const pathInput = fields.querySelector<HTMLInputElement>("[data-input='local-path']");
     pathInput?.addEventListener("blur", () => autoFillName(pathInput));
     const urlInput = fields.querySelector<HTMLInputElement>("[data-input='gh-url']");
-    urlInput?.addEventListener("blur", () => autoFillName(urlInput));
+    urlInput?.addEventListener("input", () => syncGitUrlHintAndFields(urlInput, false));
+    urlInput?.addEventListener("blur", () => syncGitUrlHintAndFields(urlInput, true));
     // Wire the folder picker button.
     fields.querySelector("[data-action='pick']")?.addEventListener("click", async () => {
       try {
@@ -270,12 +318,18 @@ export function openAddPicker(): void {
     // 拖拽区：dragover 要 preventDefault 才允许 drop；drop 里拿文件字节直接导入。
     const dropzone = fields.querySelector<HTMLElement>("[data-drop='zip']");
     if (dropzone) {
+      bindButtonKeys(dropzone);
       const importDropped = async (file: File) => {
         if (!/\.(zip|skill)$/i.test(file.name)) {
           toast("只支持 .zip / .skill 压缩包", "error");
           return;
         }
+        if (file.size > MAX_DROP_ZIP_BYTES) {
+          toast("压缩包超过 50 MB，请点击下方「选择文件」按路径导入", "error");
+          return;
+        }
         dropzone.classList.add("is-busy");
+        modal.setBusy(true);
         try {
           const dataB64 = await fileToBase64(file);
           const typed = fields.querySelector<HTMLInputElement>("[data-input='name']")?.value.trim() ?? "";
@@ -283,6 +337,7 @@ export function openAddPicker(): void {
         } catch (err) {
           toast(`添加失败：${err}`, "error");
         } finally {
+          modal.setBusy(false);
           dropzone.classList.remove("is-busy");
         }
       };
@@ -359,13 +414,16 @@ export function openAddPicker(): void {
           // 拷贝模式：内容进中央仓库，来源注册的是仓库而不是原路径，
           // 所以不做同路径来源去重（原文件夹很可能本来就是个来源）。
           btn.textContent = "拷贝中…";
+          modal.setBusy(true);
           try {
             const src = await api.addLocalSource(name, path, "flat", [], true);
             markPendingPostAdd(src.id, "local");
             await store.refresh();
+            modal.setBusy(false);
             toast("已拷贝到中央仓库，扫描中…", "info");
             modal.close();
           } finally {
+            modal.setBusy(false);
             btn.textContent = "下一步";
           }
           return;
@@ -377,33 +435,52 @@ export function openAddPicker(): void {
         if (existing && (await continueToPostAdd(existing))) return;
         // Register with empty auto-sync targets — step 2 (post-add) sets them.
         const src = await api.addLocalSource(name, path, "flat", []);
+        const syncGitUrl = (fields.querySelector<HTMLInputElement>("[data-input='local-git-url']")?.value || "").trim();
+        if (syncGitUrl) {
+          try {
+            await api.bindLocalGitRemote(src.id, syncGitUrl, null);
+          } catch (gitErr) {
+            toast(`本地来源已添加，但绑定 Git 失败：${gitErr}`, "info");
+          }
+        }
         markPendingPostAdd(src.id, "local");
         await store.refresh();
-        toast("扫描中…", "info");
+        toast(syncGitUrl ? "已添加并绑定 Git，扫描中…" : "扫描中…", "info");
         modal.close();
       } else if (chosenType === "github") {
-        const url = (fields.querySelector<HTMLInputElement>("[data-input='gh-url']")!.value || "").trim();
-        const branch = (fields.querySelector<HTMLInputElement>("[data-input='gh-branch']")?.value || "").trim();
-        if (!url) { toast("请填写仓库地址", "error"); btn.disabled = false; return; }
-        if (!name) name = defaultName(url);
+        const rawUrl = (fields.querySelector<HTMLInputElement>("[data-input='gh-url']")!.value || "").trim();
+        const typedBranch = (fields.querySelector<HTMLInputElement>("[data-input='gh-branch']")?.value || "").trim();
+        if (!rawUrl) { toast("请填写仓库地址", "error"); btn.disabled = false; return; }
+        const parsed = parseGitWebUrl(rawUrl);
+        const url = parsed.repoUrl;
+        const branch = typedBranch || parsed.branch || "";
+        if (!name) name = parsed.repoName || defaultName(url);
         // Same-URL re-add: skip registration, jump straight to step 2.
+        const targetKey = canonicalGitUrlKey(url);
         const existing = store.get().sources.find(
-          (s) => s.kind === "github" && s.location === url,
+          (s) => s.kind === "github" && canonicalGitUrlKey(s.location) === targetKey,
         );
         if (existing && (await continueToPostAdd(existing))) return;
         const src = await api.addGithubSource(name, url, "flat", branch || null);
         markPendingPostAdd(src.id, "github");
         await store.refresh();
-        toast("正在后台克隆，请稍候", "info");
+        toast(
+          parsed.strippedWebPath
+            ? `已识别为根仓库 ${parsed.repoName}，正在后台克隆，完成后可勾选需要的 skill`
+            : "正在后台克隆，请稍候",
+          "info",
+        );
         modal.close();
       } else if (chosenType === "zip") {
         const path = (fields.querySelector<HTMLInputElement>("[data-input='zip-path']")!.value || "").trim();
         if (!path) { toast("请选择或填写压缩包路径", "error"); btn.disabled = false; return; }
         if (!name) name = defaultName(path);
         btn.textContent = "解压中…";
+        modal.setBusy(true);
         try {
           await importZipAndContinue(() => api.addZipSource(name, path));
         } finally {
+          modal.setBusy(false);
           btn.textContent = "下一步";
         }
       }

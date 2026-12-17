@@ -10,14 +10,20 @@ class Store {
   private snapshot: StateSnapshot | null = null;
   private listeners = new Set<Listener>();
   private loading = false;
+  private reqSeq = 0;
 
   async load(): Promise<void> {
+    const seq = ++this.reqSeq;
     this.loading = true;
     try {
-      this.snapshot = await api.getState();
+      const next = await api.getState();
+      if (seq !== this.reqSeq) return;
+      this.snapshot = next;
       this.notify();
     } finally {
-      this.loading = false;
+      if (seq === this.reqSeq) {
+        this.loading = false;
+      }
     }
   }
 
@@ -82,10 +88,10 @@ export function healthyInstallations() {
   return store.get().installations.filter(isHealthy);
 }
 
-/** 显示用：把 /Users/xxx 开头的绝对路径折叠成 ~/，任何要渲染给用户看的
- *  路径都应先过这个函数（title 提示里保留原始绝对路径）。 */
+/** 显示用：把 /Users/xxx（macOS）或 /home/xxx（Linux）开头的绝对路径折叠成 ~/，
+ *  任何要渲染给用户看的路径都应先过这个函数（title 提示里保留原始绝对路径）。 */
 export function tildePath(p: string): string {
-  return (p ?? "").replace(/^\/Users\/[^/]+/, "~");
+  return (p ?? "").replace(/^\/(?:Users|home)\/[^/]+/, "~");
 }
 
 export function formatBytes(bytes: number): string {

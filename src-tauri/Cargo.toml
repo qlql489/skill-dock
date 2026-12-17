@@ -1,6 +1,6 @@
 [package]
 name = "skill-dock"
-version = "0.1.1"
+version = "0.2.0"
 description = "A unified skill manager for AI agent directories"
 authors = ["jacob"]
 edition = "2021"
@@ -47,6 +47,10 @@ parking_lot = "0.12"
 log = "0.4"
 env_logger = "0.11"
 tauri-plugin-single-instance = "2"
+
+# CLI 与 GUI 共用的进程锁（flock）。Cargo.lock 里已有传递依赖，不会新增包。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 # this feature is used for production builds or when a dev server is not specified, DO NOT REMOVE!!
