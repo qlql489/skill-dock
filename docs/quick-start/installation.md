@@ -14,6 +14,22 @@
 
 从 [Releases](https://github.com/qlql489/skill-dock/releases) 下载 `.msi` 安装包,双击运行,按向导完成安装。
 
+### Linux (x64)
+
+从 [Releases](https://github.com/qlql489/skill-dock/releases) 下载 `.deb` 或 `.AppImage`:
+
+```sh
+# Debian / Ubuntu 安装 .deb
+sudo apt install ./SkillDock-v*-Linux-x64.deb
+
+# 或直接运行免安装 .AppImage（支持应用内自动更新）
+chmod +x SkillDock-v*-Linux-x64.AppImage
+./SkillDock-v*-Linux-x64.AppImage
+```
+
+> Ubuntu 24.04 默认未预装旧版 `libfuse2`,如直接运行 `.AppImage` 提示 FUSE 相关错误,可加上环境变量运行:
+> `APPIMAGE_EXTRACT_AND_RUN=1 ./SkillDock-v*-Linux-x64.AppImage`
+
 ## macOS 提示「无法验证开发者」怎么办
 
 首次打开如果弹出「无法验证 App 是否包含恶意软件」或「无法打开,因为无法验证开发者」:
@@ -28,7 +44,7 @@
 ## 需要额外装什么吗
 
 - 日常使用:**不需要任何额外依赖**
-- 添加 GitHub 来源或使用技能市场:需要系统 `git` 和 `curl`(macOS 自带;Windows 建议安装 [Git for Windows](https://gitforwindows.org),它同时提供 `git` 和 `curl`)
+- 添加 GitHub 来源、跨机 Git 同步或使用技能市场:需要系统 `git` 和 `curl`(macOS 与主流 Linux 自带;Windows 建议安装 [Git for Windows](https://gitforwindows.org),它同时提供 `git` 和 `curl`)
 
 ## 下一步
 

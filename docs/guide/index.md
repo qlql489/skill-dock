@@ -9,7 +9,9 @@
 3. [组合](./combos) — 一组技能一键应用
 4. [本机 skill 管理](./local-skills) — 把已散落的技能收编进库
 5. [技能市场](./market) — 从 skills.sh / SkillHub / ClawHub 发现技能
-6. [更新与待办](./updates) — 来源更新怎么确认,异常软链怎么处理
+6. [跨机 Git 同步与迁移](./git-sync) — 用私有 Git 仓库在多台电脑间同步 Skill 与安装状态
+7. [CLI 与 Agent 助手](./cli) — 在终端或通过 AI Agent 直接操作 SkillDock
+8. [更新与待办](./updates) — 来源更新怎么确认,异常软链怎么处理
 
 ## 核心工作流
 

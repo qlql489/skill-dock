@@ -17,7 +17,7 @@ export default defineConfig({
       { text: '设置', link: '/settings/' },
       {
         text: '下载',
-        link: 'https://github.com/your-github-id/skill-dock/releases',
+        link: 'https://github.com/qlql489/skill-dock/releases',
       },
     ],
     sidebar: [
@@ -38,6 +38,8 @@ export default defineConfig({
           { text: '组合', link: '/guide/combos' },
           { text: '本机 skill 管理', link: '/guide/local-skills' },
           { text: '技能市场', link: '/guide/market' },
+          { text: '跨机 Git 同步与迁移', link: '/guide/git-sync' },
+          { text: 'CLI 与 Agent 助手', link: '/guide/cli' },
           { text: '更新与待办', link: '/guide/updates' },
         ],
       },
@@ -55,7 +57,7 @@ export default defineConfig({
     socialLinks: [
       {
         icon: 'github',
-        link: 'https://github.com/your-github-id/skill-dock',
+        link: 'https://github.com/qlql489/skill-dock',
       },
     ],
     outline: {

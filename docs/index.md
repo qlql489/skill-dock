@@ -7,7 +7,7 @@ hero:
   tagline: "本地文件夹、GitHub 仓库、技能市场 → 同一个中央技能库 → 符号链接安装到 38+ 个 Agent，改完即生效。"
   actions:
     - theme: brand
-      text: 下载 macOS / Windows
+      text: 下载 macOS / Windows / Linux
       link: https://github.com/qlql489/skill-dock/releases
     - theme: brand
       text: 快速上手
@@ -24,6 +24,10 @@ features:
     details: 技能只存一份，通过符号链接分发到 Claude Code、Codex 等 Agent 目录。修改即生效，卸载无残留。
   - title: 三个技能市场内置
     details: skills.sh、SkillHub、ClawHub 的搜索与热门榜单直接搬进应用，一键装进中央库。
+  - title: 跨机 Git 双向同步
+    details: 中央仓库独立于运行状态，绑定私有 Git 即可同步纯 Skill 与可移植状态清单，新电脑一键还原全部仓库与软链。
+  - title: 命令行 CLI 与 Agent 助手
+    details: 同一个二进制兼作 skilldock CLI，配合内置操作技能可直接让 AI Agent 帮你管理技能。
   - title: 被动更新，先看 diff
     details: 来源更新只比较远端 SHA，绝不自动拉取；更新前给 git 级预览，确认后才落盘。
   - title: 安全的软链所有权
@@ -46,6 +50,7 @@ import { withBase } from 'vitepress'
 
 - macOS：从 [Releases](https://github.com/qlql489/skill-dock/releases) 下载 `.dmg` 安装包，支持 Apple Silicon 和 Intel
 - Windows：从 [Releases](https://github.com/qlql489/skill-dock/releases) 下载 `.msi` 安装包
+- Linux (x64)：从 [Releases](https://github.com/qlql489/skill-dock/releases) 下载 `.deb` 或 `.AppImage`
 - 首次安装如果被系统拦截，直接看 [下载安装](/quick-start/installation)
 
 ## 推荐阅读路径

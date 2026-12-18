@@ -2,15 +2,25 @@
 
 ## 数据放在哪
 
-新安装的应用状态都在 `~/.skill-dock/`。从 Skill Manager 升级时，SkillDock 会继续读取已有的 `~/.skill-manager/`，避免移动文件造成配置丢失：
+SkillDock 将**应用运行状态**与**中央技能存储**物理分离,避免状态缓存与技能文件混在一起:
+
+1. **应用数据目录**(不进 Git):新安装默认在 `~/.skill-dock/`;从旧版 Skill Manager 升级时,会继续读取已有的 `~/.skill-manager/`,避免移动文件造成配置丢失:
 
 ```
 ~/.skill-dock/
-├── state.json      # 来源、Agent、安装关系、组合配置
-└── repos/<uuid>/   # GitHub 来源的本地克隆
+├── state.json      # 本机来源索引、Agent 路径、软链台账与偏好设置
+└── repos/<uuid>/   # 第三方 Git 来源的本地只读克隆缓存
 ```
 
-技能本体永远留在来源目录(你的文件夹、克隆的仓库、市场下载的目录),`state.json` 只记录索引和软链关系。删掉 SkillDock,技能文件原封不动。
+2. **中央仓库**(纯 Skill 文件,可直接绑定 Git 同步):新安装默认位于 `~/SkillDock/skills/`,可在「设置 → 同步 → 中央仓库」更改路径或一键安全迁移(复制含 `.git` 的全部技能、自动重连 Agent 与项目软链、旧目录进废纸篓可恢复):
+
+```
+~/SkillDock/skills/
+├── <your-skills>/          # 收编、市场安装或自建的纯 Skill 目录
+└── .skilldock-sync.json    # 开启清单同步时自动维护的可移植逻辑清单（不含本机绝对路径）
+```
+
+技能本体永远留在你的来源目录,`state.json` 只记录本机索引和软链关系。删掉 SkillDock,技能文件原封不动。
 
 ## 安装的安全规则
 
