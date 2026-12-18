@@ -10,9 +10,9 @@
 #        TAURI_SIGNING_PRIVATE_KEY_PASSWORD  = key password (may be empty)
 #
 # Flow: tag push → 4 build jobs (mac arm64 / mac x64 / win msi / linux x64 deb+AppImage, all signed) →
-# publish job collects artifacts, generates latest.json (signature field is the
-# base64 of each .sig file's full content — that's what tauri-plugin-updater
-# expects), then creates the GitHub Release. The client endpoint
+# publish job collects artifacts, generates latest.json (Tauri v2 .sig files are
+# already base64-encoded minisign signatures, so embed their raw content directly
+# without re-encoding), then creates the GitHub Release. The client endpoint
 # `.../releases/latest/download/latest.json` picks the new version up instantly.
 
 name: Release
@@ -179,13 +179,14 @@ jobs:
           VERSION=$(node -p "require('./package.json').version")
           REPO="${{ github.repository }}"
           PUB_DATE="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-          # tauri-plugin-updater expects the signature field to be the
-          # base64-encoding of the FULL .sig file content (see its
-          # verify_signature: base64_decode(signature) → minisign parse).
-          SIG_AARCH64="$(base64 -w0 "stage/SkillDock_aarch64.app.tar.gz.sig")"
-          SIG_X64="$(base64 -w0 "stage/SkillDock_x64.app.tar.gz.sig")"
-          SIG_WINDOWS="$(base64 -w0 "stage/SkillDock-v${VERSION}-Windows.msi.sig")"
-          SIG_LINUX_X64="$(base64 -w0 "stage/SkillDock-v${VERSION}-Linux-x64.AppImage.sig")"
+          # Tauri v2's generated `.sig` files already contain the base64-encoded
+          # minisign signature payload expected by tauri-plugin-updater; do NOT
+          # base64-encode them a second time (which causes "Invalid encoding in
+          # minisign data"). Strip trailing newlines only.
+          SIG_AARCH64="$(tr -d '\r\n' < "stage/SkillDock_aarch64.app.tar.gz.sig")"
+          SIG_X64="$(tr -d '\r\n' < "stage/SkillDock_x64.app.tar.gz.sig")"
+          SIG_WINDOWS="$(tr -d '\r\n' < "stage/SkillDock-v${VERSION}-Windows.msi.sig")"
+          SIG_LINUX_X64="$(tr -d '\r\n' < "stage/SkillDock-v${VERSION}-Linux-x64.AppImage.sig")"
           BASE="https://github.com/${REPO}/releases/download/${GITHUB_REF_NAME}"
           jq -n \
             --arg version "$VERSION" \
